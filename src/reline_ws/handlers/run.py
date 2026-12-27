@@ -34,9 +34,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..environment import environment
 from ..errors import Code, RunError, explain, in_worker
-from ..pipeline import PipelineWs, check_device, sources_of
-from ..preprocess import MODELS_DIR, run_preprocessors
-from ..progress import Phase, ProgressTracker, pipeline_windows, preprocess_windows
+from ..pipeline import PipelineWs, check_device, check_input, check_readers, sources_of
+from ..preprocess import MODELS_DIR, paths_of, run_preprocessors, unpacked_folder
+from ..progress import Phase, ProgressTracker, Stage, Window, pipeline_windows, preprocess_windows
 from ..protocol import (
     E_ACCEPTED,
     E_ATTACHED,
@@ -102,8 +102,9 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
     conn.owned = record.run_id
     conn.registry.attach(conn, record, request_id)
     await conn.reply(request_id, E_ACCEPTED, {"run_id": record.run_id})
+    presets = [conn.configs_dir, conn.default_configs_dir]
     record.task = asyncio.create_task(
-        _run_job(conn.registry, record, nodes, preprocess, postprocess, models_dir, root)
+        _run_job(conn.registry, record, nodes, preprocess, postprocess, models_dir, root, presets)
     )
 
 
@@ -189,6 +190,7 @@ async def _run_job(
     postprocess: list[dict],
     models_dir: str,
     root: str | None,
+    presets: list[str | None],
 ) -> None:
     """The run's task. However the work ends, the watchers get their `done` and the
     gate opens: a run that dies without either blocks the server until a restart."""
@@ -206,7 +208,7 @@ async def _run_job(
         error: RunError | None = None
         try:
             finished = await _work(
-                record, tracker, nodes, preprocess, postprocess, models_dir, root
+                record, tracker, nodes, preprocess, postprocess, models_dir, root, presets
             )
             status = "done" if finished else "cancelled"
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
@@ -252,17 +254,19 @@ async def _work(
     postprocess: list[dict],
     models_dir: str,
     root: str | None,
+    presets: list[str | None],
 ) -> bool:
     """Both phases of a run. Returns False when it was cancelled."""
     if not nodes and not preprocess and not postprocess:
         raise RunError(Code.EMPTY_PIPELINE, "pipeline is empty: nothing to do")
     await in_worker(check_device, nodes)
-    # Two phases, two bars: the preprocessors fill the bar from 0 %, and
-    # `begin_phase` resets it once they are through, so a long download
-    # does not eat the image loop's scale.
-    if preprocess:
-        await tracker.begin_phase(Phase.PREPROCESS)
-        keep_going = await run_preprocessors(
+    # `cleandir` goes last, wherever the config has it: it deletes the previous result,
+    # so everything that can refuse the run has to come before it
+    preprocess = sorted(preprocess, key=lambda item: item.get("type") == "cleandir")
+    cleaned = paths_of("cleandir", preprocess, root)
+
+    async def run_kinds(*kinds: str) -> bool:
+        return await run_preprocessors(
             preprocess,
             nodes,
             root,
@@ -270,18 +274,38 @@ async def _work(
             preprocess_windows(preprocess),
             record.cancel_event,
             models_dir,
-            await in_worker(sources_of, nodes, postprocess),
+            [*presets, *await in_worker(sources_of, nodes, postprocess)],
+            kinds,
         )
-        if not keep_going:
+
+    # Two phases, two bars: the preprocessors fill the bar from 0 %, and
+    # `begin_phase` resets it once they are through, so a long download
+    # does not eat the image loop's scale.
+    if preprocess:
+        await tracker.begin_phase(Phase.PREPROCESS)
+        await run_kinds()
+        unpacked = [unpacked_folder(path) for path in paths_of("unarchive", preprocess, root)]
+        await in_worker(check_readers, nodes, unpacked)
+        if not await run_kinds("download", "unarchive"):
             return False
-    await tracker.begin_phase(Phase.PROCESS)
-    read_window, image_window = pipeline_windows()
+    if cleaned:
+        await tracker.open_stage(Stage.READ, Window(0.0, 0.0))
+    else:
+        await tracker.begin_phase(Phase.PROCESS)
+    await in_worker(check_input, nodes, cleaned, record.cancel_event)
+    if record.cancel_event.is_set():
+        return False
     # `build` constructs every node, and an upscale node loads its model
     # (disk, CUDA init) right there: seconds of blocking work. On the
     # event loop it froze the heartbeat and every other socket — the
     # client then gave the connection up as dead exactly when a run
     # started, and could not redial until the load was over.
     pipeline = await in_worker(PipelineWs.build, nodes, postprocess)
+    if cleaned:
+        if not await run_kinds("cleandir"):
+            return False
+        await tracker.begin_phase(Phase.PROCESS)
+    read_window, image_window = pipeline_windows()
     if not await pipeline.run(tracker, record.cancel_event, read_window, image_window):
         return False
     await tracker.finish()

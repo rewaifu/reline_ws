@@ -8,7 +8,8 @@ Three kinds, all real (WS_API.md, «Препроцессоры»):
 * `unarchive` — unpacks an archive, or a folder of archives, recursively
   (see `archives.py`);
 * `cleandir` — empties a writer's output folder before the run, so stale files
-  from the previous run cannot mix with the new ones.
+  from the previous run cannot mix with the new ones. Goes last, after the checks
+  of the pipeline: a run that is refused keeps the previous result.
 
 Both are blocking file work, so each item runs in a worker thread while the
 event loop polls a small shared state for progress and cancellation. The
@@ -19,6 +20,7 @@ the run ends, while the worker finishes what it was doing in the background.
 from __future__ import annotations
 
 import asyncio
+import glob
 import logging
 import os
 import shutil
@@ -130,15 +132,26 @@ def _run_cleandir(state: StepState, target: str) -> None:
     state.done = 1
 
 
+def paths_of(kind: str, preprocess: list[dict[str, Any]], root: str | None) -> list[str]:
+    """What the preprocessors of one kind are going to work on."""
+    return [
+        resolve_path(str(normalize_options(item.get("options")).get("path")), root)
+        for item in preprocess
+        if item.get("type") == kind
+    ]
+
+
 def check_preprocess(preprocess: list[dict[str, Any]], root: str | None, keep: list[str]) -> None:
     """Refuse the section before any of it runs.
 
     A type this runner does not know is not skipped: the pipeline behind it counts
     on what it was meant to prepare. And `cleandir` never takes down a folder with
     something the run (or the machine) needs inside — the images it is about to
-    read, the models, the root itself. One wrong path in the UI would otherwise
-    delete them all, and there is no undo.
+    read, the models, the saved presets, the root itself. One wrong path in the UI
+    would otherwise delete them all, and there is no undo. The pages of an archive are
+    among them: `cleandir` comes after `unarchive`, and the archive is gone by then.
     """
+    archives = paths_of("unarchive", preprocess, root)
     for position, item in enumerate(preprocess):
         kind = item.get("type")
         error: RunError | None = None
@@ -146,7 +159,14 @@ def check_preprocess(preprocess: list[dict[str, Any]], root: str | None, keep: l
             error = RunError(Code.UNKNOWN_NODE, f"unknown preprocessor: {kind}", type=str(kind))
         elif kind == "cleandir":
             target = resolve_path(str(normalize_options(item.get("options")).get("path")), root)
-            held = next((path for path in keep if holds(target, path)), None)
+            filled = [
+                unpacked_folder(path)
+                for archive in archives
+                for path in (archive, *glob.glob(f"{glob.escape(os.path.abspath(target))}.*"))
+                if holds(archive, path)
+                or (os.path.isfile(archive) and holds(unpacked_folder(archive), path))
+            ]
+            held = next((path for path in (*keep, *filled) if holds(target, path)), None)
             if held is not None:
                 error = RunError(
                     Code.CLEAN_REFUSED,
@@ -210,17 +230,22 @@ async def run_preprocessors(
     windows: list[Window],
     cancel_event: asyncio.Event,
     models_dir: str = MODELS_DIR,
-    keep: list[str] | None = None,
+    keep: list[str | None] | None = None,
+    kinds: tuple[str, ...] = PREPROCESSORS,
 ) -> bool:
-    """Run the preprocess section. Returns False when cancelled.
+    """Run the preprocess section, or only the `kinds` whose turn it is: it is checked
+    whole every time. Returns False when cancelled.
 
     `nodes` is mutated in place (upscale model paths are repointed at the
     installed files), so the pipeline must be built after this returns. `keep`
-    is what the run reads from: `cleandir` refuses a folder that holds any of it.
+    is what must survive, the images the run reads first of all: `cleandir`
+    refuses a folder that holds any of it.
     """
     held = [path for path in (root, models_dir, *(keep or ())) if path]
     await in_worker(check_preprocess, preprocess, root, held)
     for index, item in enumerate(preprocess):
+        if item.get("type") not in kinds:
+            continue
         if cancel_event.is_set():
             return False
         stage, label = _stage_of(item)

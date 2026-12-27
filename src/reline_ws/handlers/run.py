@@ -95,9 +95,11 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
 async def handle_stop(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
     raw = d.get("run_id")
     run_id = raw if isinstance(raw, str) and raw else (conn.owned or _followed(conn))
-    record = conn.registry.get(run_id) if run_id else conn.registry.current()
+    # without a number it is the caller's own run or none: a client that was just
+    # told `busy` must not end the run it was refused for
+    record = conn.registry.get(run_id) if run_id else None
     if record is None or record.status != "running":
-        logger.debug("stop with nothing running")
+        logger.debug("stop ignored: no running run to apply it to")
         await conn.reply(request_id, "ok")
         return
     record.cancel_event.set()

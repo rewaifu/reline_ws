@@ -539,7 +539,9 @@ def main() -> int:
     print("errors:", flush=True)
     patches.apply()
     # the failures below are deliberate; their tracebacks would drown the report
-    logging.getLogger("uvicorn.error").setLevel(logging.CRITICAL)
+    log = logging.getLogger("uvicorn.error")
+    level = log.level
+    log.setLevel(logging.CRITICAL)
     tmp = tempfile.mkdtemp(prefix="reline_ws_errors_")
     try:
         check_names(checks)
@@ -554,6 +556,7 @@ def main() -> int:
         asyncio.run(check_cancelled_worker(checks))
         asyncio.run(check_dispatch(checks))
     finally:
+        log.setLevel(level)
         shutil.rmtree(tmp, ignore_errors=True)
     return finish(checks)
 

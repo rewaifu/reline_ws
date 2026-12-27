@@ -4,7 +4,7 @@
 
 * already installed (exact name, then stem match) -> no download, and the
   upscale node is simply repointed at the installed file;
-* url points at a model file (`.pth`/`.pt`/`.safetensors`) -> moved there as-is;
+* url points at a model file (one of `MODEL_SUFFIXES`) -> moved there as-is;
 * url points at an archive -> extracted, the model file with the matching name
   is found inside and moved to `MODELS_DIR`.
 
@@ -34,11 +34,11 @@ from typing import Any, Callable
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from ..errors import Code, RunError, located, reason_of
+from ..pipeline import MODEL_SUFFIXES
 from .archives import extract
 
 logger = logging.getLogger("uvicorn.error")
 
-MODEL_SUFFIXES = {".pth", ".pt", ".safetensors"}
 #: 1 MiB: big enough for a fast link, small enough to keep `on_bytes` lively
 CHUNK_BYTES = 1024 * 1024
 #: silence on the wire, not the length of the download

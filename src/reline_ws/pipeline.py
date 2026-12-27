@@ -301,7 +301,7 @@ def place_of(section: str, item: dict, position: int) -> dict[str, Any]:
 
 
 #: what an installed model file looks like
-MODEL_SUFFIXES = (".pth", ".pt", ".safetensors")
+MODEL_SUFFIXES = (".pth", ".pt", ".ckpt", ".safetensors")
 
 
 def looks_like_model_path(value: str) -> bool:

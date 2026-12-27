@@ -66,6 +66,18 @@ def main() -> int:
             os.path.basename(install_model(models, "4x_c", "file://" + raw)),
             "4x_c.safetensors",
         )
+
+        with open(os.path.join(models, "4x_e.ckpt"), "wb") as handle:
+            handle.write(b"weights-e")
+        checks.eq("a .ckpt is an installed model as well", install_model(models, "4x_e", None), os.path.join(models, "4x_e.ckpt"))
+        raw = os.path.join(tmp, "4x_f.ckpt")
+        with open(raw, "wb") as handle:
+            handle.write(b"weights-f")
+        checks.eq("…and a link may lead to one", install_model(models, "4x_f", "file://" + raw), os.path.join(models, "4x_f.ckpt"))
+        archive = os.path.join(tmp, "4x_g.zip")
+        make_zip(archive, {"4x_g.ckpt": b"weights-g"})
+        checks.eq("…or an archive hold one", install_model(models, "4x_g", "file://" + archive), os.path.join(models, "4x_g.ckpt"))
+
         error = checks.fails("a missing model without a url is an error", "model_not_found", install_model, models, "4x_missing", None)
         checks.eq("…that names the model", error.params["model"], "4x_missing")
 

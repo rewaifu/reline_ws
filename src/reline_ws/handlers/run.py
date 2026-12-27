@@ -20,7 +20,8 @@ the bug that made error messages appear to vanish.
 Session contract: the run is owned by the registry, not by the socket that
 started it. A dead socket only unsubscribes; the job keeps going, and a
 reconnected client learns its `run_id` via `status` and resumes watching via
-`attach`.
+`attach`. A client that got no answer to its `start` repeats it: with a `run_id`
+of its own the repeat joins the run it began instead of doing the work twice.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from ..environment import environment
@@ -39,10 +41,11 @@ from ..protocol import (
     E_ACCEPTED,
     E_ATTACHED,
     E_DONE,
+    E_PROGRESS,
     E_STATUS,
     done_payload,
 )
-from ..runs import BusyError, RunRecord, RunRegistry
+from ..runs import BusyError, RunRecord, RunRegistry, is_run_id
 
 if TYPE_CHECKING:
     from ..session import Connection
@@ -51,6 +54,15 @@ logger = logging.getLogger("uvicorn.error")
 
 
 async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
+    run_id = d.get("run_id")
+    if run_id is not None:
+        if not is_run_id(run_id):
+            reason = "run_id must be 1-64 letters, digits, `-` or `_`"
+            raise RunError(Code.INVALID_REQUEST, reason, reason=reason)
+        known = conn.registry.get(run_id)
+        if known is not None:
+            await _rejoin(conn, request_id, known, d)
+            return
     if conn.owned is not None:
         record = conn.registry.get(conn.owned)
         if record is not None and record.status == "running":
@@ -69,14 +81,17 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
     # keeps the server-wide folder (`RELINE_MODELS_DIR`).
     models_dir = conn.resolve_models(d.get("models")) or MODELS_DIR
     try:
-        record = conn.registry.start(request_id)
+        record = conn.registry.start(request_id, run_id)
     except BusyError as exc:
         # `run_id` sits next to the message: that is where a client that knows no
-        # codes looks for the run to attach to
+        # codes looks for the run to attach to. A client that numbered its own run
+        # is told that this one is not it: an older runner cannot say, and there a
+        # repeated `start` has to take the run in flight for its own
         await conn.refuse(
             request_id,
             RunError(Code.BUSY, "worker busy"),
             **({"run_id": exc.run_id} if exc.run_id else {}),
+            **({"own": False} if run_id is not None else {}),
         )
         return
     try:
@@ -90,6 +105,29 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
     record.task = asyncio.create_task(
         _run_job(conn.registry, record, nodes, preprocess, postprocess, models_dir, root)
     )
+
+
+async def _rejoin(
+    conn: "Connection", request_id: int, record: RunRecord, d: dict[str, Any]
+) -> None:
+    """A `start` that was already taken up: the client lost the answer, not the run.
+    It gets the frames the first one would have got, from where the run is now, and
+    its new connection remembers the same folders."""
+    conn.resolve_root(d.get("root"))
+    conn.resolve_models(d.get("models"))
+    # a presets folder that cannot be made is no reason to refuse a run already taken
+    with suppress(OSError):
+        conn.prepare_configs_dir(d.get("configs"))
+    result = record.result
+    if result is None:
+        conn.owned = record.run_id
+        conn.registry.attach(conn, record, request_id)
+    logger.info("run %s: start repeated, %s", record.run_id, record.status)
+    await conn.reply(request_id, E_ACCEPTED, {"run_id": record.run_id})
+    if result is not None:
+        await conn.reply(request_id, E_DONE, result)
+    elif record.progress is not None and record.result is None:
+        await conn.reply(request_id, E_PROGRESS, record.progress)
 
 
 async def handle_stop(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
@@ -134,7 +172,8 @@ async def handle_attach(conn: "Connection", request_id: int, d: dict[str, Any]) 
         raise RunError(Code.NO_ACTIVE_RUN, "no active run")
     # an attach remembers the run as "ours" when we are not already busy with
     # our own: `stop` without a `run_id` then stops the watched run
-    if conn.owned is None or conn.registry.get(conn.owned) is None:
+    own = conn.registry.get(conn.owned) if conn.owned is not None else None
+    if own is None or own.status != "running":
         conn.owned = record.run_id
     conn.registry.attach(conn, record, request_id)
     await conn.reply(request_id, E_ATTACHED, conn.registry.snapshot(record))
@@ -193,6 +232,9 @@ async def _run_job(
                 ok=False, error=error.line(), failure=failure, warnings=tracker.warnings
             )
         outcome["run_id"] = record.run_id
+        # Whoever comes while `done` is on its way to the others is not on their
+        # list: the record is what tells it that the run is over.
+        record.status, record.result = status, outcome
         # Terminal frame first: `finish` unsubscribes the watchers, so publishing
         # after it would deliver `done` to nobody — exactly the silent-run bug.
         await registry.publish(record, E_DONE, dict(outcome))

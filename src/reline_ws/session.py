@@ -153,8 +153,8 @@ class Connection:
         if self.closed:
             return
         self.closed = True
+        # `owned` stays: a `stop` the client sent before leaving may still be queued
         self.registry.detach(self)
-        self.owned = None
         logger.info(
             "client detached: run continues%s",
             f" (write failed: {type(exc).__name__})" if exc is not None else "",

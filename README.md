@@ -197,11 +197,16 @@ INFO:     client detached: run continues (write failed: WebSocketDisconnect)
 ```
 
 No `run … failed` line — a dead socket is not a broken pipeline — and no
-`done` frame to a socket nobody is reading. The outcome is retained for 5
-minutes, so a client that dropped at 99 % can still read it via
-`status {run_id}`. A reconnect is `status` → `attach {run_id}`, never a second
-`start`: while the old run lives, a repeat earns `worker busy {run_id}` naming
-the run to attach to. A *real* failure on a live socket is still loud:
+`done` frame to a socket nobody is reading. The last 100 outcomes are kept, so a
+client that dropped at 99 % can still read its own via `status {run_id}`. A
+reconnect is `status` → `attach {run_id}`.
+
+A client that dropped before `accepted` does not know whether its `start` got
+through, and repeats it. To make that safe it numbers the run itself
+(`start {pipeline, run_id}`): a number the runner knows starts nothing, the answer
+is `accepted` and then the frames of that run — or its `done` at once when it is
+over. Without a number a repeat is a new run, and while the old one lives it earns
+`worker busy {run_id}` naming the run to attach to. A *real* failure on a live socket is still loud:
 traceback in the log, `done {ok: false, error, failure}` on the wire.
 
 ### Reading the public answer

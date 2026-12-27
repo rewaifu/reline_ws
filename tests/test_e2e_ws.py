@@ -172,6 +172,43 @@ async def resume(checks: Checks, tmp: str, endpoint: str, log_path: str) -> None
     checks.eq("…and the detached batch ran to the end", written, ABANDON_IMAGES)
 
 
+async def repeat(checks: Checks, tmp: str, endpoint: str) -> None:
+    """The link drops between `start` and `accepted`, and the run is over by the time
+    the client is back: its second `start` used to wipe the result and do it all again."""
+    target = os.path.join(tmp, "repeat_out")
+    start = {
+        "pipeline": pipeline(
+            [
+                {"type": "folder_reader", "options": {"path": os.path.join(tmp, "in"), "mode": "rgb", "recursive": False}},
+                {"type": "folder_writer", "options": {"path": target, "format": "png"}},
+            ],
+            [{"type": "cleandir", "options": {"path": target}}],
+        ),
+        "run_id": "e2e-repeat",
+    }
+    ws = await websockets.connect(endpoint, max_size=None)
+    await send(ws, {"m": "start", "id": 60, "d": start})
+    async with websockets.connect(endpoint, max_size=None) as probe:
+        deadline = time.monotonic() + 60
+        while True:
+            await send(probe, {"m": "status", "id": 61, "d": {"run_id": "e2e-repeat"}})
+            status = (await read_frame(probe))["d"].get("status")
+            if status == "done":
+                break
+            assert time.monotonic() < deadline, f"the run did not finish: {status}"
+            await asyncio.sleep(0.05)
+    ws.transport.abort()
+    # not one of ours: a second run would clean it away
+    marker = os.path.join(target, "marker.txt")
+    Path(marker).touch()
+
+    async with websockets.connect(endpoint, max_size=None) as ws:
+        await send(ws, {"m": "start", "id": 62, "d": start})
+        frames = await read_until_done(ws)
+    checks.eq("a repeated start answers with the end of the first run", [(frame["m"], frame["d"]["run_id"]) for frame in frames], [("accepted", "e2e-repeat"), ("done", "e2e-repeat")])
+    checks.eq("…a good one", frames[-1]["d"]["ok"], True)
+    checks.eq("…and leaves the result alone", len(os.listdir(target)), 13)
+
 
 async def no_gpu(checks: Checks, tmp: str, endpoint: str) -> None:
     """Upscale on a machine without CUDA and without the permission to use the CPU.
@@ -491,6 +528,7 @@ def main() -> int:
         checks.ok("the server answers on the endpoint")
         asyncio.run(scenario(checks, tmp, f"ws://127.0.0.1:{port}/run"))
         asyncio.run(no_gpu(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        asyncio.run(repeat(checks, tmp, f"ws://127.0.0.1:{port}/run"))
         log = read_log(log_path)
         checks.true("a failed run is in the log with its code and place", "[cuda_unavailable]" in log and "nodes[1] upscale" in log)
         checks.true("…next to what the machine runs", "runs on version " in log)

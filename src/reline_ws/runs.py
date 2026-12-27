@@ -3,16 +3,19 @@
 One run at a time (GPU-bound, `BusyGate`). The old contract cancelled the job
 when its socket died; the new one keeps it running detached, so a client that
 lost the network (sleeping tab, flapping tunnel, restarted proxy) can
-`attach` by `run_id` and keep watching instead of repeating `start` — a
-repeat is not a resume, it is a second job the gate would refuse anyway.
+`attach` by `run_id` and keep watching.
 
-A finished run is retained for `RETAIN_S`, so a client that dropped at 99 %
-can still ask `status` and read its `done`.
+A client that lost the network before `accepted` cannot tell whether its `start`
+got through, so it may name the run itself (`start {run_id}`) and repeat the
+frame: a number the registry knows never begins a second job. That is why the
+finished runs are remembered (`KEEP_FINISHED`), not the last one alone — it is
+also how a client that dropped at 99 % reads its `done`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -24,8 +27,14 @@ from .protocol import event
 if TYPE_CHECKING:
     from .session import Connection
 
-#: how long a finished run answers `status`/`attach` after its `done`
+#: how long the last finished run is the answer to a `status` that names none
 RETAIN_S = 300.0
+#: how many finished runs are remembered by their number. A count and not a time:
+#: a laptop that slept for hours still repeats the `start` it got no answer to
+KEEP_FINISHED = 100
+
+#: a number a client may give its run: it goes to the log and to other clients
+_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class BusyError(Exception):
@@ -56,13 +65,18 @@ def new_run_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def is_run_id(raw: Any) -> bool:
+    return isinstance(raw, str) and _RUN_ID.fullmatch(raw) is not None
+
+
 class RunRegistry:
-    """The server-wide runs: at most one active, plus the last finished one."""
+    """The server-wide runs: at most one active, plus the finished ones."""
 
     def __init__(self, gate: BusyGate) -> None:
         self._gate = gate
         self._active: RunRecord | None = None
-        self._last: RunRecord | None = None
+        #: run_id -> run, the oldest first
+        self._finished: dict[str, RunRecord] = {}
 
     # -- lookup ----------------------------------------------------------
 
@@ -72,33 +86,27 @@ class RunRegistry:
 
     def retained(self) -> RunRecord | None:
         """The last finished run, while its retention window lasts."""
-        self._prune()
-        return self._last
+        last = next(reversed(self._finished.values()), None)
+        if last is None or last.finished_at is None:
+            return None
+        return last if time.monotonic() - last.finished_at <= RETAIN_S else None
 
     def get(self, run_id: str) -> RunRecord | None:
-        """Active or retained run by id; None when unknown or expired."""
+        """Active or finished run by id; None when unknown or long forgotten."""
         if self._active is not None and self._active.run_id == run_id:
             return self._active
-        if self._last is not None and self._last.run_id == run_id:
-            self._prune()
-            return self._last
-        return None
-
-    def _prune(self) -> None:
-        if self._last is not None and self._last.finished_at is not None:
-            if time.monotonic() - self._last.finished_at > RETAIN_S:
-                self._last = None
+        return self._finished.get(run_id)
 
     # -- lifecycle -------------------------------------------------------
 
-    def start(self, request_id: int) -> RunRecord:
-        """Take the gate for a new run; raises BusyError while one runs."""
-        self._prune()
+    def start(self, request_id: int, run_id: str | None = None) -> RunRecord:
+        """Take the gate for a new run; raises BusyError while one runs. `run_id`
+        is the client's own number for it, one that `get` does not know."""
         if self._active is not None:
             raise BusyError(self._active.run_id)
         if not self._gate.acquire():
             raise BusyError(None)
-        record = RunRecord(run_id=new_run_id(), request_id=request_id)
+        record = RunRecord(run_id=run_id or new_run_id(), request_id=request_id)
         self._active = record
         return record
 
@@ -120,7 +128,9 @@ class RunRegistry:
         record.holders.clear()
         if self._active is record:
             self._active = None
-        self._last = record
+        self._finished[record.run_id] = record
+        if len(self._finished) > KEEP_FINISHED:
+            del self._finished[next(iter(self._finished))]
         self._gate.release()
 
     # -- watching ---------------------------------------------------------
@@ -135,11 +145,9 @@ class RunRegistry:
         names = [run_id] if run_id is not None else list(conn.follow)
         for name in names:
             conn.follow.pop(name, None)
-            record = self._active if self._active is not None else None
-            candidates = [record, self._last]
-            for candidate in candidates:
-                if candidate is not None and candidate.run_id == name:
-                    candidate.holders.pop(id(conn), None)
+            record = self.get(name)
+            if record is not None:
+                record.holders.pop(id(conn), None)
 
     def snapshot(self, record: RunRecord) -> dict[str, Any]:
         """What `status`/`attached` report: phase, last numbers, outcome."""

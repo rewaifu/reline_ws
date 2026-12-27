@@ -233,4 +233,7 @@ class Connection:
                 logger.error("handler failed for %r: %s", method, error, exc_info=exc)
             else:
                 logger.info("%s refused [%s]: %s", method, error.code.value, error.line())
-            await self.refuse(request_id, error)
+            # `own` as in a `busy` answer: an older runner cannot know the number a
+            # `start` went out with, and there the run in flight may be the client's
+            extra = {"own": False} if error.code is Code.UNKNOWN_RUN else {}
+            await self.refuse(request_id, error, **extra)

@@ -15,7 +15,7 @@ from reline_ws.gate import BusyGate
 from reline_ws.handlers.configs import config_path
 from reline_ws.handlers.fs import list_directory, parse_extensions
 from reline_ws.protocol import E_ECHO, E_ERROR, E_LS, FrameError, done_payload, pack, unpack
-from reline_ws.runs import BusyError
+from reline_ws.runs import KEEP_FINISHED, RETAIN_S, BusyError
 from reline_ws.session import Connection
 from starlette.websockets import WebSocketDisconnect
 
@@ -53,6 +53,21 @@ class DeadSocket(FakeSocket):
     async def send_bytes(self, payload: bytes) -> None:
         self.writes += 1
         raise self.error()
+
+
+class StuckSocket(FakeSocket):
+    """Holds a `done` back until it is let through: a client with a slow link."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached = asyncio.Event()
+        self.let = asyncio.Event()
+
+    async def send_bytes(self, payload: bytes) -> None:
+        if unpack(payload)["m"] == "done":
+            self.reached.set()
+            await self.let.wait()
+        await super().send_bytes(payload)
 
 
 def code_of(frame: dict[str, Any]) -> str | None:
@@ -306,6 +321,122 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("done payload carries the failure", (stored["ok"], stored["error"]), (False, "boom"))
 
 
+async def repeated_start(checks: Checks, tmp: str) -> None:
+    """The link drops before `accepted`, and the client sends the same `start` again
+    over a new socket: a run it numbered itself is joined, never done twice."""
+    target = os.path.join(tmp, "result")
+    os.makedirs(target)
+    page = os.path.join(target, "page.png")
+    # wipes the result folder: whether the work was done twice is seen on the disk
+    wipe = {"nodes": [], "preprocess": [{"type": "cleandir", "options": {"path": target}}]}
+    failing = {"nodes": [], "preprocess": []}
+    first, _ = make_connection()
+
+    def redial() -> tuple[Connection, FakeSocket]:
+        socket = FakeSocket()
+        return Connection(socket, first.gate, registry=first.registry), socket
+
+    async def run(conn: Connection, run_id: str | None, config: dict[str, Any]) -> None:
+        d = {"pipeline": config} if run_id is None else {"pipeline": config, "run_id": run_id}
+        await conn.dispatch({"m": "start", "id": 1, "d": d})
+        record = conn.registry.current()
+        assert record is not None and record.task is not None
+        await record.task
+
+    # -- the run is still going -------------------------------------------
+    await first.dispatch({"m": "start", "id": 1, "d": {"pipeline": wipe, "run_id": "mine-1"}})
+    checks.eq("a run takes the number the client gave it", first.ws.last, {"m": "accepted", "id": 1, "d": {"run_id": "mine-1"}})
+    record = first.registry.current()
+    assert record is not None and record.task is not None
+    first.registry.note_progress(record, {"percent": 40})
+    again, socket = redial()
+    await again.dispatch({"m": "start", "id": 2, "d": {"pipeline": wipe, "run_id": "mine-1"}})
+    checks.eq("a repeated start joins the run that is going", [frame["m"] for frame in socket.frames], ["accepted", "progress"])
+    checks.eq("…under its number, with the numbers it is at", [frame["d"] for frame in socket.frames], [{"run_id": "mine-1"}, {"percent": 40, "run_id": "mine-1"}])
+    checks.eq("…and starts nothing", first.registry.current() is record, True)
+    await again.dispatch({"m": "start", "id": 3, "d": {"pipeline": wipe, "run_id": "mine-2"}})
+    checks.eq("…while another number on that socket is another run", code_of(socket.last), "already_running")
+
+    stranger, theirs = redial()
+    await stranger.dispatch({"m": "start", "id": 1, "d": {"pipeline": wipe, "run_id": "other-1"}})
+    checks.eq("a runner busy with another run says it is not the client's own", (code_of(theirs.last), theirs.last["d"]["run_id"], theirs.last["d"]["own"]), ("busy", "mine-1", False))
+    await stranger.dispatch({"m": "start", "id": 2, "d": {"pipeline": wipe}})
+    checks.eq("…and cannot tell when the client gave no number", (code_of(theirs.last), "own" in theirs.last["d"]), ("busy", False))
+
+    await record.task
+    checks.eq("the one who came back gets the end", [(frame["id"], frame["d"]["ok"]) for frame in socket.of("done")], [(2, True)])
+
+    # -- the run is over ---------------------------------------------------
+    async def repeat(name: str, run_id: str, config: dict[str, Any], ok: bool) -> None:
+        with open(page, "wb") as handle:
+            handle.write(b"p")
+        conn, socket = redial()
+        await conn.dispatch({"m": "start", "id": 7, "d": {"pipeline": config, "run_id": run_id}})
+        checks.eq(name, [(frame["m"], frame["id"], frame["d"]["run_id"]) for frame in socket.frames], [("accepted", 7, run_id), ("done", 7, run_id)])
+        checks.eq("…with its outcome", socket.last["d"]["ok"], ok)
+        checks.eq("…and starts nothing", conn.registry.current(), None)
+        checks.true("…so the result stays on the disk", os.path.exists(page))
+
+    await repeat("a repeated start of a finished run answers with its end", "mine-1", wipe, True)
+    await run(first, "mine-3", failing)
+    await repeat("…of a failed one too", "mine-3", failing, False)
+    await run(stranger, None, QUICK)
+    await repeat("…even when somebody else's run has ended since", "mine-1", wipe, True)
+
+    # -- how long a run is remembered ---------------------------------------
+    for finished in ("mine-1", "mine-3", str(theirs.last["d"]["run_id"])):
+        old = first.registry.get(finished)
+        assert old is not None and old.finished_at is not None
+        old.finished_at -= RETAIN_S + 1
+    await stranger.dispatch({"m": "status", "id": 8, "d": {}})
+    checks.eq("an old run is not what the server is doing", theirs.last["d"]["status"], "idle")
+    await repeat("…but its number is still known", "mine-1", wipe, True)
+    for _ in range(KEEP_FINISHED):
+        first.registry.finish(first.registry.start(9), "done", done_payload(ok=True))
+    checks.eq("the oldest runs are forgotten in the end", first.registry.get("mine-1"), None)
+
+    for asked in ("status", "attach"):
+        await stranger.dispatch({"m": asked, "id": 8, "d": {"run_id": "mine-1"}})
+        checks.eq(f"…and `{asked}` answers for the number: there is no such run", (code_of(theirs.last), theirs.last["d"]["own"]), ("unknown_run", False))
+
+    # -- while the end is on its way to somebody else --------------------------
+    stuck = StuckSocket()
+    slow = Connection(stuck, first.gate, registry=first.registry)
+    await slow.dispatch({"m": "start", "id": 1, "d": {"pipeline": QUICK, "run_id": "mine-4"}})
+    ending = first.registry.current()
+    assert ending is not None and ending.task is not None
+    await stuck.reached.wait()
+    late, seen = redial()
+    await late.dispatch({"m": "start", "id": 2, "d": {"pipeline": QUICK, "run_id": "mine-4"}})
+    checks.eq("a start repeated at that moment learns the end", [frame["m"] for frame in seen.frames], ["accepted", "done"])
+    late, seen = redial()
+    await late.dispatch({"m": "attach", "id": 3, "d": {"run_id": "mine-4"}})
+    checks.eq("…and so does an attach", (seen.last["d"]["status"], seen.last["d"].get("result", {}).get("ok")), ("done", True))
+    stuck.let.set()
+    await ending.task
+    checks.eq("…and the slow one gets its own", len(stuck.of("done")), 1)
+
+    # -- the new connection is as good as the first one -------------------------
+    folders = {"root": tmp, "models": "weights", "configs": "presets"}
+    await late.dispatch({"m": "start", "id": 4, "d": {"pipeline": QUICK, "run_id": "mine-4", **folders}})
+    checks.eq("a repeated start brings its folders along", (late.root, late.resolve_models(None), late.configs_dir), (tmp, os.path.join(tmp, "weights"), os.path.join(tmp, "presets")))
+    blocked = os.path.join(tmp, "folder", "note.txt", "presets")
+    await late.dispatch({"m": "start", "id": 5, "d": {"pipeline": QUICK, "run_id": "mine-4", "configs": blocked}})
+    checks.eq("…and one that cannot be made does not turn the run down", seen.last["m"], "done")
+
+    going = first.registry.start(11)
+    await slow.dispatch({"m": "attach", "id": 6, "d": {"run_id": going.run_id}})
+    await slow.dispatch({"m": "stop", "id": 7, "d": {}})
+    checks.true("a stop is about the run being watched, not the one that is over", going.cancel_event.is_set())
+    first.registry.finish(going, "cancelled", done_payload(ok=False, cancelled=True))
+
+    # -- the number comes from outside and goes to the log --------------------
+    for junk in (7, "", "a b", "a\n", "../a", "x" * 65, ["a"]):
+        conn, socket = redial()
+        await conn.dispatch({"m": "start", "id": 9, "d": {"pipeline": wipe, "run_id": junk}})
+        checks.eq(f"a bad run_id is refused: {junk!r:.12}", (code_of(socket.last), conn.registry.current()), ("invalid_request", None))
+
+
 def main() -> int:
     checks = Checks("session")
     print("session:", flush=True)
@@ -330,6 +461,7 @@ def main() -> int:
         checks.eq("…and accepts plain ones", config_path(tmp, "a.json"), os.path.join(tmp, "a.json"))
 
         asyncio.run(scenario(checks, tmp))
+        asyncio.run(repeated_start(checks, tmp))
 
         checks.raises("a non-map frame is a FrameError", FrameError, unpack, pack([1, 2, 3]))
     finally:

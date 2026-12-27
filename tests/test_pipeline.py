@@ -91,7 +91,8 @@ def main() -> int:
     checks.eq("a bare model name waits for its download", model_of("4x_fake"), "4x_fake")
     checks.eq("a mounted path is left alone", model_of("/mnt/models/4x_a.pth"), "/mnt/models/4x_a.pth")
     checks.eq("a relative model path lands under root", model_of("weights/4x_a.pth"), "/data/weights/4x_a.pth")
-    checks.eq("…also without a slash", model_of("4x_a.pth"), "/data/4x_a.pth")
+    for name in ("4x_a.pth", "4x_a.pt", "4x_a.ckpt", "4x_a.safetensors"):
+        checks.eq(f"…also without a slash: {name}", model_of(name), f"/data/{name}")
     checks.eq("a model url is not a path", model_of("https://cdn.example/4x_a.pth"), "https://cdn.example/4x_a.pth")
     checks.eq("nothing is invented without root", PipelineWs.prepare_config({"nodes": [{"type": "upscale", "options": {"model": "weights/4x_a.pth"}}]}, None)[0][0]["options"]["model"], "weights/4x_a.pth")
 

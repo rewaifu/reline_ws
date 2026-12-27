@@ -7,7 +7,7 @@ extracted, so an interrupted run never loses data it has not written yet.
 
 from __future__ import annotations
 
-import logging
+import glob
 import os
 import re
 import shutil
@@ -18,8 +18,6 @@ import patoolib
 from patoolib.util import PatoolError
 
 from ..errors import Code, RunError, reason_of
-
-logger = logging.getLogger("uvicorn.error")
 
 ARCHIVE_SUFFIXES = {
     ".zip",
@@ -32,7 +30,16 @@ ARCHIVE_SUFFIXES = {
     ".zst",
     ".lz4",
     ".lzma",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".cbz",
+    ".cbr",
+    ".cb7",
+    ".cbt",
 }
+
+STAGING = ".reline.part"
 
 #: `on_step(name, finished)`: the archive that is being unpacked right now, and
 #: whether it is through. Announcing the name at the start is what labels a long
@@ -42,11 +49,8 @@ ARCHIVE_SUFFIXES = {
 StepCallback = Callable[[str, bool], None]
 
 
-def is_archive(path: str) -> bool:
-    try:
-        return os.path.isfile(path) and patoolib.is_archive(path)
-    except Exception:
-        return False
+def is_archive(name: str) -> bool:
+    return Path(name).suffix.lower() in ARCHIVE_SUFFIXES and not name.startswith(".")
 
 
 def strip_archive_suffixes(name: str) -> str:
@@ -57,21 +61,18 @@ def strip_archive_suffixes(name: str) -> str:
     return stem
 
 
-def count_archives(target: str) -> int:
-    """How many archives an `unarchive` step starts with — a cheap scandir
-    walk, used to size the progress of that step. Nested archives are only
-    discovered while unpacking, so the count grows as the step runs and the
-    caller keeps reporting the latest value."""
-    if os.path.isfile(target):
-        return 1
-    if not os.path.isdir(target):
-        return 0
-    return sum(
-        1
-        for _dirpath, _dirnames, filenames in os.walk(target)
-        for name in filenames
-        if Path(name).suffix.lower() in ARCHIVE_SUFFIXES
+def find_archives(folder: str) -> list[str]:
+    return sorted(
+        os.path.join(path, name)
+        for path, _, names in os.walk(folder)
+        for name in names
+        if is_archive(name) and STAGING not in path
     )
+
+
+def archive_beside(folder: str) -> str | None:
+    named = glob.glob(f"{glob.escape(folder)}.*")
+    return min((path for path in named if unpacked_folder(path) == folder), default=None)
 
 
 def _merge(source: str, target: str) -> None:
@@ -79,6 +80,8 @@ def _merge(source: str, target: str) -> None:
     for entry in os.listdir(source):
         src = os.path.join(source, entry)
         dst = os.path.join(target, entry)
+        if entry.startswith("._") or os.path.islink(src):
+            continue
         if os.path.isdir(src):
             os.makedirs(dst, exist_ok=True)
             _merge(src, dst)
@@ -96,21 +99,22 @@ def extract(archive: str, outdir: str) -> None:
     name-for-name merge makes the step idempotent — a re-run, or the replayed
     `start` of a reconnected client, lands the same files in the same place.
     """
-    staging = f"{outdir}.part"
+    staging = f"{outdir}{STAGING}"
     shutil.rmtree(staging, ignore_errors=True)
     try:
         # never interactive: on an archive with a password the unpacker would sit
         # on its prompt in the server's terminal, and the run with it, forever
         patoolib.extract_archive(archive, outdir=staging, verbosity=-1, interactive=False)
-        # the merge starts only once the archive is fully out, so `outdir` never
-        # shows a half-extracted tree
-        os.makedirs(outdir, exist_ok=True)
-        _merge(staging, outdir)
     except PatoolError as exc:
-        raise _archive_error(archive, outdir, exc) from exc
-    finally:
+        error = _archive_error(archive, outdir, exc)
         # half an archive left behind would be read as images by the next run
         shutil.rmtree(staging, ignore_errors=True)
+        raise error from exc
+    # the merge starts only once the archive is fully out, so `outdir` never
+    # shows a half-extracted tree
+    os.makedirs(outdir, exist_ok=True)
+    _merge(staging, outdir)
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 #: `could not find an executable program to extract format rar; candidates are rar,unrar,7z`
@@ -150,26 +154,6 @@ def _archive_error(archive: str, outdir: str, exc: PatoolError) -> RunError:
     )
 
 
-def _dearchive_folder(folder: str, on_step: StepCallback | None) -> None:
-    for entry in sorted(os.listdir(folder)):
-        obj = os.path.join(folder, entry)
-        if os.path.isdir(obj):
-            _dearchive_folder(obj, on_step)
-        elif is_archive(obj):
-            base = strip_archive_suffixes(entry)
-            if not base:
-                logger.warning("unarchive: cannot derive a folder name for %s, skipped", obj)
-                continue
-            outdir = os.path.join(folder, base)
-            if on_step is not None:
-                on_step(entry, False)
-            extract(obj, outdir)
-            if on_step is not None:
-                on_step(entry, True)
-            _dearchive_folder(outdir, on_step)
-            os.remove(obj)
-
-
 def unpacked_folder(archive: str) -> str:
     """Where an archive ends up: `/data/ch01.zip` -> `/data/ch01`."""
     return os.path.join(
@@ -177,16 +161,34 @@ def unpacked_folder(archive: str) -> str:
     )
 
 
+def _refuse_collisions(archives: list[str]) -> None:
+    taken: dict[str, str] = {}
+    for archive in archives:
+        folder = unpacked_folder(archive)
+        first = taken.setdefault(folder, archive)
+        if first != archive:
+            raise RunError(
+                Code.ARCHIVES_COLLIDE,
+                f"{first} and {archive} would be unpacked into the same folder",
+                path=folder,
+                count=2,
+                names=[os.path.basename(first), os.path.basename(archive)],
+            )
+
+
 def dearchive(target: str, on_step: StepCallback | None = None) -> None:
     """Unpack `target` (an archive, or a folder of archives) in place."""
     if os.path.isdir(target):
-        _dearchive_folder(target, on_step)
-        return
-    outdir = unpacked_folder(target)
-    if on_step is not None:
-        on_step(os.path.basename(target), False)
-    extract(target, outdir)
-    if on_step is not None:
-        on_step(os.path.basename(target), True)
-    _dearchive_folder(outdir, on_step)
-    os.remove(target)
+        folder, archives = target, find_archives(target)
+    else:
+        folder, archives = unpacked_folder(target), [target]
+    while archives:
+        _refuse_collisions(archives)
+        for archive in archives:
+            if on_step is not None:
+                on_step(os.path.basename(archive), False)
+            extract(archive, unpacked_folder(archive))
+            if on_step is not None:
+                on_step(os.path.basename(archive), True)
+            os.remove(archive)
+        archives = find_archives(folder)

@@ -5,8 +5,8 @@ Three kinds, all real (WS_API.md, «Препроцессоры»):
 * `download` — installs an upscale model into the run's model folder (the
   `models` base from `start`, `RELINE_MODELS_DIR` when absent) and repoints every
   upscale node that asked for it by name (see `models.py`);
-* `unarchive` — unpacks an archive, or a folder of archives, recursively
-  (see `archives.py`);
+* `unarchive` — unpacks every archive in a folder, given as `/raws` or `/raws.zip`;
+  an empty folder is filled from the archive of its name (see `archives.py`);
 * `cleandir` — empties a writer's output folder before the run, so stale files
   from the previous run cannot mix with the new ones. Goes last, after the checks
   of the pipeline: a run that is refused keeps the previous result.
@@ -24,13 +24,14 @@ import glob
 import logging
 import os
 import shutil
+import threading
 from dataclasses import dataclass
 from typing import Any
 
 from ..errors import Code, RunError, abandon, in_worker
 from ..pipeline import PATH_PREPROCESSORS, holds, place_of, resolve_path
 from ..progress import ProgressTracker, Stage, Window
-from .archives import count_archives, dearchive, unpacked_folder
+from .archives import STAGING, archive_beside, dearchive, find_archives, unpacked_folder
 from .models import install_model, normalize_options, rewrite_upscale_models
 
 logger = logging.getLogger("uvicorn.error")
@@ -84,18 +85,10 @@ def _run_download(state: StepState, models_dir: str, nodes: list[dict], options:
         logger.info("download: %d upscale node(s) repointed to %s", rewritten, path)
 
 
-def _run_unarchive(state: StepState, target: str) -> None:
-    if not os.path.exists(target):
-        # an archive is removed once it is unpacked, so the second start of the
-        # same config finds its folder instead — nothing to do, not a failure
-        folder = unpacked_folder(target)
-        if os.path.isdir(folder) and os.listdir(folder):
-            logger.info("unarchive: %s is already unpacked, skipping", target)
-            state.total = state.done = 1
-            return
-        raise RunError(Code.ARCHIVE_NOT_FOUND, f"archive does not exist: {target}", path=target)
-    state.total = count_archives(target)
+_UNPACKING = threading.Lock()
 
+
+def _run_unarchive(state: StepState, target: str) -> None:
     def on_archive(name: str, finished: bool) -> None:
         # the name labels the unpack while it runs; the counter only moves once
         # the archive is actually out (see `StepCallback`)
@@ -103,9 +96,19 @@ def _run_unarchive(state: StepState, target: str) -> None:
         if finished:
             state.done += 1
 
-    dearchive(target, on_archive)
-    # nested archives can push the total up while we unpack
-    state.total = max(state.total, state.done)
+    with _UNPACKING:
+        folder = unpacked_folder(os.path.abspath(target))
+        empty = all(name.startswith(".") for _, _, names in os.walk(folder) for name in names)
+        interrupted = os.path.isdir(f"{folder}{STAGING}")
+        archive = target if os.path.isfile(target) else None
+        if archive is None and (empty or interrupted):
+            archive = archive_beside(folder)
+        if archive is None and empty:
+            raise RunError(Code.ARCHIVE_NOT_FOUND, f"archive does not exist: {target}", path=target)
+        state.total = 1 if archive else len(find_archives(folder))
+        dearchive(archive or folder, on_archive)
+        # nested archives can push the total up while we unpack
+        state.total = max(state.total, state.done)
 
 
 def _run_cleandir(state: StepState, target: str) -> None:
@@ -163,8 +166,7 @@ def check_preprocess(preprocess: list[dict[str, Any]], root: str | None, keep: l
                 unpacked_folder(path)
                 for archive in archives
                 for path in (archive, *glob.glob(f"{glob.escape(os.path.abspath(target))}.*"))
-                if holds(archive, path)
-                or (os.path.isfile(archive) and holds(unpacked_folder(archive), path))
+                if holds(archive, path) or holds(unpacked_folder(archive), path)
             ]
             held = next((path for path in (*keep, *filled) if holds(target, path)), None)
             if held is not None:

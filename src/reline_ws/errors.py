@@ -69,6 +69,7 @@ class Code(str, Enum):
     ARCHIVE_NOT_FOUND = "archive_not_found"
     ARCHIVE_INVALID = "archive_invalid"
     ARCHIVE_TOOL_MISSING = "archive_tool_missing"
+    ARCHIVES_COLLIDE = "archives_collide"
 
     # -- the machine -----------------------------------------------------
     CUDA_UNAVAILABLE = "cuda_unavailable"

@@ -191,8 +191,8 @@ async def check_archives(checks: Checks, tmp: str) -> None:
     want = ["raws", "raws/ch1", "raws/ch1/a.png", "raws/output", "raws/output/a.png"]
     for name, code, more in (
         ("an output inside the unpacked folder is emptied and filled", None, []),
-        ("…and again: the archive is gone, the result packed by the user stays", None, ["raws/output.zip"]),
-        ("…but a new archive would take it along into the folder to be emptied", "clean_refused", ["raws.zip", "raws/output.zip"]),
+        ("…and again: the archive is gone", None, []),
+        ("…but the result packed by the user would be unpacked into the folder to be emptied", "clean_refused", ["raws/output.zip"]),
     ):
         for path in more:
             pack(os.path.join(root, path), "a.png")

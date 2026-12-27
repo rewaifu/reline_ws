@@ -14,6 +14,9 @@ Performance notes (why it looks like this):
   name what actually costs time without a round trip per node;
 * the reader's iterator is lazy, so `len()` gives the total without decoding
   a single file (and without holding the images in memory).
+
+Every node call is wrapped in `errors.located`: a failure leaves this module as a
+`RunError` that names the node and the image it happened on.
 """
 
 from __future__ import annotations
@@ -22,10 +25,12 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from reline.nodes import (
+    INTERNAL_REGISTRY,
     FileReaderNode,
     FileWriterNode,
     FolderReaderNode,
@@ -33,13 +38,25 @@ from reline.nodes import (
 )
 from reline.pipeline import Pipeline
 from reline.static import Node
+from resselt.registry import ArchitectureNotFound
 
+from .environment import cuda_available
+from .errors import MAX_NAMES, Code, RunError, in_worker, located, raised_in, reason_of
+from .patches import TILE_OVERLAP, unreadable_files
 from .progress import ProgressTracker, Stage, Window
-from .postprocess import natural_key, run_postprocess
+from .postprocess import IMAGE_EXTENSIONS, natural_key, run_postprocess
+
 logger = logging.getLogger("uvicorn.error")
 
 READER_NODES = (FileReaderNode, FolderReaderNode)
 WRITER_NODES = (FileWriterNode, FolderWriterNode)
+READER_TYPES = ("file_reader", "folder_reader")
+WRITER_TYPES = ("file_writer", "folder_writer")
+
+#: pictures by name, readable here or not (`pepeline` knows no HEIC, AVIF, TGA…)
+PICTURE_EXTENSIONS = frozenset(
+    (*IMAGE_EXTENSIONS, ".avif", ".gif", ".heic", ".heif", ".jp2", ".jxl", ".psd", ".tga")
+)
 
 
 def label_of(node_type: str) -> str:
@@ -54,6 +71,19 @@ class PlanStep:
     type: str
     label: str
     node: Node
+    #: position in the config's `nodes` as the client sent it
+    index: int = 0
+
+    @property
+    def at(self) -> dict[str, Any]:
+        """This step, as `RunError.at` spells a place."""
+        return {"section": "nodes", "index": self.index, "node": self.type}
+
+    @property
+    def path(self) -> str | None:
+        """The folder or file a reader or a writer works with."""
+        path = getattr(getattr(self.node, "options", None), "path", None)
+        return path if isinstance(path, str) and path else None
 
     @property
     def is_reader(self) -> bool:
@@ -73,50 +103,201 @@ def resolve_path(path: str, root: str | None) -> str:
     return os.path.join(root, path)
 
 
-def reader_path(step: "PlanStep") -> str | None:
-    """Folder a reader walks, when it has one (file readers have a file)."""
-    options = getattr(step.node, "options", None)
-    path = getattr(options, "path", None)
-    return path if isinstance(path, str) and path else None
+def holds(folder: str, path: str) -> bool:
+    """Is `path` the folder itself or something inside it?
+
+    Compared by inode on the way up, so a symlink or another letter case does not
+    hide the match; by name where there is nothing on disk yet — `unarchive` may
+    create that folder a moment before `cleandir` empties it."""
+    folder = os.path.abspath(folder)
+    current = os.path.abspath(path)
+    while True:
+        try:
+            if current == folder or os.path.samefile(current, folder):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
-def check_steps(steps: list["PlanStep"]) -> None:
+def sources_of(nodes: list[dict], postprocess: list[dict]) -> list[str]:
+    """What has to be on the disk before the run: images, own models, backgrounds.
+
+    A folder that an earlier writer of the same config fills is not one of them:
+    the second pass of a two-pass pipeline reads it, and emptying it first is
+    exactly what `cleandir` is for."""
+    written: list[str] = []
+    sources: list[str] = []
+    for item in nodes:
+        options = item.get("options")
+        if not isinstance(options, dict):
+            continue
+        kind, path, model = item.get("type"), options.get("path"), options.get("model")
+        if isinstance(path, str):
+            if kind in WRITER_TYPES:
+                written.append(path)
+            elif kind in READER_TYPES and not any(holds(folder, path) for folder in written):
+                sources.append(path)
+        if kind == "upscale" and isinstance(model, str) and looks_like_model_path(model):
+            sources.append(model)
+    for item in postprocess:
+        options = item.get("options")
+        source = options.get("source_path") if isinstance(options, dict) else None
+        if not isinstance(source, str):
+            continue
+        others = [folder for folder in written if folder != options.get("path")]
+        if not any(holds(folder, source) for folder in others):
+            sources.append(source)
+    return sources
+
+
+def check_steps(steps: list[PlanStep]) -> None:
     """Refuse a chain that cannot write, before it reads a single file.
 
     A run whose writer is missing — or switched off in the UI, which drops it
-    the same way — reads and processes images and then reports success while
-    nothing lands on disk: indistinguishable from "I pressed start and nothing
-    happened". A reader folder that is not there is worse: upstream `_scandir`
-    swallows the error and returns an empty list, so the run finishes green
-    over zero images. Both shapes become `done {ok: false, error}` here, which
-    the run log shows; a preprocess-only run has no steps and is left alone.
+    the same way, or placed above the reader — reads and processes images and
+    then reports success while nothing lands on disk: indistinguishable from "I
+    pressed start and nothing happened". A preprocess-only run has no steps and
+    is left alone.
     """
     if not steps:
         return
     if not any(step.is_reader for step in steps):
-        raise ValueError("pipeline has no reader: nothing would be read")
-    if not any(step.is_writer for step in steps):
-        raise ValueError("pipeline has no writer: nothing would be written")
+        raise RunError(Code.NO_READER, "pipeline has no reader: nothing would be read")
+    #: the reader whose images have nowhere to go yet
+    unsaved: PlanStep | None = None
     for step in steps:
-        if not isinstance(step.node, FolderReaderNode):
-            continue
-        path = reader_path(step)
-        # checked after the preprocessors ran: `unarchive` creates the folder
-        # it unpacks into, and that folder is a normal reader path
-        if path is not None and not os.path.isdir(path):
-            raise ValueError(f"reader folder does not exist: {path}")
+        if step.is_writer:
+            unsaved = None
+        elif step.is_reader:
+            if unsaved is not None:
+                break
+            unsaved = step
+    if unsaved is not None:
+        error = RunError(Code.NO_WRITER, "pipeline has no writer: nothing would be written")
+        error.at = unsaved.at
+        raise error
+    for step in steps:
+        if step.is_reader and step.path is not None:
+            with located(path=step.path, **step.at):
+                check_source(step.path, folder=isinstance(step.node, FolderReaderNode))
+
+
+def check_source(path: str, *, folder: bool) -> None:
+    """Open what is about to be read. Upstream logs a folder it cannot list and
+    goes on with zero images, so the run would finish green over nothing.
+
+    Runs after the preprocessors: `unarchive` creates the folder it unpacks into,
+    and that folder is a normal reader path.
+    """
+    if folder:
+        os.scandir(path).close()
+    else:
+        open(path, "rb").close()
 
 
 def check_postprocess(postprocess: list[dict]) -> None:
     """Fail fast on a PSD background folder that is not there — same rule as
     the reader folder: finishing green over zero PSDs reads as a dead tool."""
-    for item in postprocess:
-        if not isinstance(item, dict) or item.get("type") != "psd_postprocess":
-            continue
+    for position, item in enumerate(postprocess):
         options = item.get("options")
         source = options.get("source_path") if isinstance(options, dict) else None
-        if isinstance(source, str) and source and not os.path.isdir(source):
-            raise ValueError(f"postprocess source folder does not exist: {source}")
+        if isinstance(source, str) and source:
+            with located(path=source, **place_of("postprocess", item, position)):
+                check_source(source, folder=True)
+
+
+def check_device(nodes: list[dict]) -> None:
+    """Refuse an upscale this machine is not allowed to do, before the
+    preprocessors download a model for it. `reline` finds out only while building
+    the node, and says so with a bare `BaseException`."""
+    for position, item in enumerate(nodes):
+        options = item.get("options")
+        if item.get("type") != "upscale" or not isinstance(options, dict):
+            continue
+        if not options.get("allow_cpu_upscale") and not cuda_available():
+            error = RunError(
+                Code.CUDA_UNAVAILABLE,
+                "CUDA is not available, and the upscale node is not allowed to run on "
+                "the CPU (allow_cpu_upscale)",
+            )
+            error.at = place_of("nodes", item, position)
+            raise error
+
+
+def check_model(options: dict) -> None:
+    """Refuse an upscale without a model file. Handed to torch, a bare name comes
+    back as `Unsupported model file extension .`, which explains nothing."""
+    model = options.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise RunError(Code.MODEL_NOT_SET, "the upscale node has no model")
+    if not os.path.isfile(model):
+        raise RunError(Code.MODEL_NOT_FOUND, f"model file does not exist: {model}", model=model)
+
+
+def check_tile(options: dict[str, Any]) -> None:
+    """Refuse a tile `resr` cannot cut an image into: it would say so with a bare
+    `AssertionError`, and only at the first image."""
+    size = options.get("exact_tiler_size")
+    if options.get("tiler") == "exact" and isinstance(size, int) and size <= TILE_OVERLAP:
+        reason = f"exact_tiler_size must be above {TILE_OVERLAP}, not {size}"
+        raise RunError(Code.BAD_OPTIONS, reason, reason=reason)
+
+
+def build_node(item: dict) -> Node:
+    """`Pipeline.from_json` for one item, with the model problems put in words: a
+    broken file comes out of torch as `invalid load key, '<'`, an unknown
+    architecture with no text at all."""
+    try:
+        return Pipeline.from_json([item]).nodes[0]
+    except Exception as exc:
+        # a file that cannot be opened and a lack of memory name themselves
+        if isinstance(exc, (OSError, MemoryError)) or not raised_in(exc, "resselt"):
+            raise
+        model = item["options"]["model"]
+        reason = reason_of(exc)
+        # nothing wrong with the file, this runner cannot use it: an architecture it
+        # does not know, or a `.pt` under a torch that no longer has `jit.load`
+        if isinstance(exc, (ArchitectureNotFound, AttributeError)):
+            raise RunError(
+                Code.MODEL_UNSUPPORTED,
+                f"model is not supported by this runner: {model} ({reason})",
+                path=model,
+                reason=reason,
+            ) from exc
+        raise RunError(
+            Code.MODEL_INVALID,
+            f"model file cannot be read: {model} ({reason})",
+            path=model,
+            reason=reason,
+        ) from exc
+
+
+def build_step(item: dict, position: int) -> PlanStep:
+    """One node, built on its own: from the whole list an error could not say
+    which node it is about."""
+    at = place_of("nodes", item, position)
+    node_type = at["node"]
+    with located(fallback=Code.BAD_OPTIONS, **at):
+        if node_type not in INTERNAL_REGISTRY:
+            raise RunError(Code.UNKNOWN_NODE, f"unknown node type: {node_type}", type=node_type)
+        if node_type == "upscale":
+            check_model(item["options"])
+            check_tile(item["options"])
+        node = build_node(item)
+    return PlanStep(type=node_type, label=label_of(node_type), node=node, index=at["index"])
+
+
+def place_of(section: str, item: dict, position: int) -> dict[str, Any]:
+    """Where a config item stands, as `RunError.at` spells a place."""
+    return {
+        "section": section,
+        "index": item.get("index", position),
+        "node": str(item.get("type")),
+    }
 
 
 #: what an installed model file looks like
@@ -145,12 +326,16 @@ def split_config(data: Any) -> tuple[list[dict], list[dict]]:
     if isinstance(data, list):
         return data, []
     if not isinstance(data, dict):
-        raise ValueError("pipeline must be a map or a list")
+        raise _invalid_config("pipeline must be a map or a list")
     nodes = data.get("nodes") or []
     preprocess = data.get("preprocess") or []
     if not isinstance(nodes, list) or not isinstance(preprocess, list):
-        raise ValueError("nodes and preprocess must be lists")
+        raise _invalid_config("nodes and preprocess must be lists")
     return nodes, preprocess
+
+
+def _invalid_config(reason: str) -> RunError:
+    return RunError(Code.INVALID_CONFIG, f"invalid pipeline config: {reason}", reason=reason)
 
 
 def _is_disabled(item: Any) -> bool:
@@ -160,6 +345,39 @@ def _is_disabled(item: Any) -> bool:
         return True
     meta = item.get("meta")
     return isinstance(meta, dict) and meta.get("disabled") is True
+
+
+def _enabled(items: list) -> list[dict]:
+    """The items to run. Each remembers its `index` in the config as it was sent:
+    an error about "node 3" has to mean the third node the user sees."""
+    return [
+        {**item, "index": index} for index, item in enumerate(items) if not _is_disabled(item)
+    ]
+
+
+#: preprocessors that are nothing without a folder to work on
+PATH_PREPROCESSORS = ("unarchive", "cleandir")
+
+
+def check_paths(section: str, items: list[dict]) -> None:
+    """Refuse an empty path before it is joined onto `root`, where it would
+    quietly become the root itself: `cleandir` then empties the whole data
+    folder and `unarchive` unpacks every archive in it."""
+    for position, item in enumerate(items):
+        options = item.get("options")
+        if not isinstance(options, dict):
+            options = {}
+        required = section == "preprocess" and item.get("type") in PATH_PREPROCESSORS
+        for key in ("path", "source_path"):
+            if key not in options and not (required and key == "path"):
+                continue
+            value = options.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                error = RunError(
+                    Code.PATH_NOT_SET, f"{item.get('type')}: `{key}` is empty", option=key
+                )
+                error.at = place_of(section, item, position)
+                raise error
 
 
 async def run_postprocess_for(
@@ -177,36 +395,29 @@ async def run_postprocess_for(
     its own: it reuses the image window the chain just filled, so the run
     reports one more `process` step instead of a new phase.
     """
-    options = getattr(writer.node, "options", None)
-    output = getattr(options, "path", None)
-    if not isinstance(output, str) or not output:
+    output = writer.path
+    if output is None:
         return True
-    entry = next(
-        (
-            item.get("options")
-            for item in postprocess
-            if isinstance(item, dict)
-            and item.get("type") == "psd_postprocess"
-            and isinstance(item.get("options"), dict)
-            and item["options"].get("path") == output
-        ),
-        None,
-    )
-    if not isinstance(entry, dict):
-        return True
-    source = entry.get("source_path")
-    if not isinstance(source, str) or not source:
-        return True
-    return await run_postprocess(
-        tracker,
-        cancel_event,
-        window,
-        f"{writer.label} PSD",
-        output,
-        source,
-        str(entry.get("fit") or "original"),
-        bool(entry.get("delete_originals") or False),
-    )
+    for position, item in enumerate(postprocess):
+        options = item.get("options")
+        if item.get("type") != "psd_postprocess" or not isinstance(options, dict):
+            continue
+        source = options.get("source_path")
+        if options.get("path") != output or not isinstance(source, str) or not source:
+            continue
+        return await run_postprocess(
+            tracker,
+            cancel_event,
+            window,
+            f"{writer.label} PSD",
+            output,
+            source,
+            str(options.get("fit") or "original"),
+            bool(options.get("delete_originals") or False),
+            place_of("postprocess", item, position),
+        )
+    return True
+
 
 class PipelineWs:
     """A built pipeline plus the step plan the runner reports progress from."""
@@ -227,12 +438,15 @@ class PipelineWs:
             data.get("postprocess") or [] if isinstance(data, dict) else []
         )
         if not isinstance(postprocess, list):
-            raise ValueError("postprocess must be a list")
-        nodes = [item for item in nodes if not _is_disabled(item)]
-        preprocess = [item for item in preprocess if not _is_disabled(item)]
-        postprocess = [item for item in postprocess if not _is_disabled(item)]
+            raise _invalid_config("postprocess must be a list")
+        nodes = _enabled(nodes)
+        preprocess = _enabled(preprocess)
+        postprocess = _enabled(postprocess)
+        check_paths("nodes", nodes)
+        check_paths("preprocess", preprocess)
+        check_paths("postprocess", postprocess)
         for item in nodes:
-            options = item.get("options") if isinstance(item, dict) else None
+            options = item.get("options")
             if not isinstance(options, dict):
                 continue
             if isinstance(options.get("path"), str):
@@ -244,7 +458,7 @@ class PipelineWs:
             if isinstance(model, str) and looks_like_model_path(model):
                 options["model"] = resolve_path(model, root)
         for item in postprocess:
-            options = item.get("options") if isinstance(item, dict) else None
+            options = item.get("options")
             if not isinstance(options, dict):
                 continue
             # the PSD pass reads backgrounds from here and writes next to the
@@ -257,11 +471,7 @@ class PipelineWs:
     @classmethod
     def build(cls, nodes: list[dict], postprocess: list[dict] | None = None) -> PipelineWs:
         """Construct after the preprocessors ran (they may rewrite options)."""
-        built = Pipeline.from_json(nodes).nodes
-        steps = [
-            PlanStep(type=str(item.get("type")), label=label_of(str(item.get("type"))), node=node)
-            for item, node in zip(nodes, built)
-        ]
+        steps = [build_step(item, position) for position, item in enumerate(nodes)]
         check_steps(steps)
         check_postprocess(postprocess or [])
         return cls(steps, postprocess or [])
@@ -277,7 +487,8 @@ class PipelineWs:
         the run was cancelled."""
         index = 0
         total_steps = len(self.steps)
-        empty: list[str] = []
+        #: why a reader gave its chain nothing, one per such reader
+        empty: list[RunError] = []
         while index < total_steps:
             if cancel_event.is_set():
                 return False
@@ -288,10 +499,15 @@ class PipelineWs:
                 continue
 
             await tracker.open_stage(Stage.READ, read_window, label=step.label, node=step.type)
-            data = await asyncio.to_thread(step.node.single_process, None)
+            # a folder reader only lists here; a file reader already decodes
+            data = await in_worker(
+                step.node.single_process,
+                None,
+                fallback=Code.IMAGES_UNREADABLE,
+                path=step.path,
+                **step.at,
+            )
             total = len(data)
-            if total == 0:
-                empty.append(reader_path(step) or step.label)
 
             end = total_steps
             for position in range(index + 1, total_steps):
@@ -302,12 +518,21 @@ class PipelineWs:
 
             if chain:
                 finished = await self._run_chain_group(
-                    tracker, cancel_event, image_window, chain, data, total
+                    tracker, cancel_event, image_window, step, chain, data, total
                 )
                 if not finished:
                     return False
 
-            if end <= total_steps and self.steps[end - 1].is_writer:
+            unread = unreadable_files(data)
+            if len(unread) >= total:
+                empty.append(nothing_read(step, unread))
+                index = end
+                continue
+            lost = pictures(unread)
+            if lost:
+                tracker.warn(images_skipped(step, lost, total))
+
+            if self.steps[end - 1].is_writer:
                 finished = await run_postprocess_for(
                     tracker, cancel_event, image_window, self.steps[end - 1], self.postprocess
                 )
@@ -321,7 +546,9 @@ class PipelineWs:
         # landed meanwhile stays a stop.
         readers = sum(1 for step in self.steps if step.is_reader)
         if not cancel_event.is_set() and empty and len(empty) == readers:
-            raise ValueError(f"no images found in: {', '.join(empty)}")
+            raise empty[0]
+        for problem in empty:
+            tracker.warn(problem)
         return True
 
     async def _run_chain_group(
@@ -329,6 +556,7 @@ class PipelineWs:
         tracker: ProgressTracker,
         cancel_event: asyncio.Event,
         window: Window,
+        reader: PlanStep,
         chain: list[PlanStep],
         data: Any,
         total: int,
@@ -339,15 +567,21 @@ class PipelineWs:
         await tracker.open_stage(
             Stage.PROCESS, window, label=first.label, node=first.type, total=total
         )
-        for position, image in enumerate(data, start=1):
+        images = iter(data)
+        for position in range(1, total + 1):
             if cancel_event.is_set():
                 return False
-            if image is not None:
-                hot = await asyncio.to_thread(_run_chain, chain, image, timings, cancel_event)
-            else:
-                hot = None
-                # skipped images do no work: yield so echo/stop still answer
-                await asyncio.sleep(0)
+            hot = await in_worker(
+                _next_image,
+                images,
+                chain,
+                timings,
+                cancel_event,
+                path=reader.path,
+                done=position - 1,
+                total=total,
+                **reader.at,
+            )
             if hot is not None:
                 await tracker.update(
                     done=position,
@@ -361,6 +595,66 @@ class PipelineWs:
         return True
 
 
+def pictures(files: list[str]) -> list[str]:
+    """The files a person would call pictures, in the order a person expects. A
+    skipped `.heic` is a page gone missing; a skipped `Thumbs.db` is nothing to report."""
+    found = [name for name in files if os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS]
+    return sorted(found, key=natural_key)
+
+
+def nothing_read(step: PlanStep, unread: list[str]) -> RunError:
+    """Why a reader fed the chain no image at all."""
+    path = step.path or step.label
+    lost = pictures(unread)
+    if lost:
+        error = RunError(
+            Code.IMAGES_UNREADABLE,
+            f"none of the {len(lost)} images could be read in: {path}",
+            path=path,
+            count=len(lost),
+            names=lost[:MAX_NAMES],
+        )
+    else:
+        error = RunError(
+            Code.NO_IMAGES, f"no images found in: {path}", path=path, files=len(unread)
+        )
+    error.at = step.at
+    return error
+
+
+def images_skipped(step: PlanStep, lost: list[str], total: int) -> RunError:
+    """Some pictures of a folder could not be read: the result misses pages."""
+    error = RunError(
+        Code.IMAGES_SKIPPED,
+        f"{len(lost)} of {total} files could not be read and were skipped",
+        path=step.path,
+        count=len(lost),
+        names=lost[:MAX_NAMES],
+    )
+    error.at = step.at
+    return error
+
+
+def image_name(image: Any) -> str | None:
+    """`ch01/003`: `reline` keeps the name of an image without its extension."""
+    name = getattr(image, "basename", None)
+    return os.path.join(getattr(image, "dir", None) or "", name) if name else None
+
+
+def _next_image(
+    images: Iterator[Any],
+    chain: list[PlanStep],
+    timings: list[float],
+    cancel_event: asyncio.Event,
+) -> PlanStep | None:
+    """Decode the next image and run it through the chain. Decoding belongs in the
+    worker too: from a slow network folder it would hold up the heartbeat."""
+    image = next(images, None)
+    if image is None:
+        return None
+    return _run_chain(chain, image, timings, cancel_event)
+
+
 def _run_chain(
     chain: list[PlanStep],
     image: Any,
@@ -369,13 +663,16 @@ def _run_chain(
 ) -> PlanStep | None:
     """Run one image through the chain in the worker thread; returns the node
     that spent the most time on it."""
+    # taken now: a node may hand on something that no longer knows its name
+    name = image_name(image)
     for position in range(len(timings)):
         timings[position] = 0.0
     for position, step in enumerate(chain):
         if cancel_event.is_set():
             break
         started = time.perf_counter()
-        image = step.node.single_process(image)
+        with located(fallback=Code.NODE_FAILED, path=step.path, image=name, **step.at):
+            image = step.node.single_process(image)
         timings[position] = time.perf_counter() - started
         if step.is_writer:
             break

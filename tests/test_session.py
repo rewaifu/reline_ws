@@ -55,14 +55,19 @@ class DeadSocket(FakeSocket):
         raise self.error()
 
 
+def code_of(frame: dict[str, Any]) -> str | None:
+    """The machine-readable side of an `error` or a `done` frame."""
+    return frame["d"].get("failure", {}).get("code")
+
+
 def make_connection() -> tuple[Connection, FakeSocket]:
     socket = FakeSocket()
     return Connection(socket, BusyGate()), socket
 
 
-#: a config the job can actually finish (unknown preprocessors are skipped,
-#: an empty image loop over zero steps is a success) without touching images
-QUICK = {"nodes": [], "preprocess": [{"type": "wat", "options": {}}]}
+#: a config the job can actually finish (a folder that is not there is already
+#: clean, an empty image loop over zero steps is a success) without touching images
+QUICK = {"nodes": [], "preprocess": [{"type": "cleandir", "options": {"path": "/nonexistent/reline"}}]}
 
 
 async def scenario(checks: Checks, tmp: str) -> None:
@@ -76,6 +81,7 @@ async def scenario(checks: Checks, tmp: str) -> None:
     await conn.dispatch({"m": "nope", "id": 6, "d": {}})
     checks.eq("unknown method is an error", socket.last["m"], E_ERROR)
     checks.true("…that names the method", "nope" in socket.last["d"]["message"])
+    checks.eq("…with a code for the client", socket.last["d"]["failure"], {"code": "unknown_method", "params": {"method": "nope"}})
     checks.eq("…and is not fatal", socket.last["d"]["fatal"], False)
 
     await conn.dispatch({"m": "echo"})
@@ -100,7 +106,7 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("ls method constant", E_LS, "ls")
 
     await conn.dispatch({"m": "ls", "id": 11, "d": {}})
-    checks.eq("ls without a path is an error", socket.last["m"], E_ERROR)
+    checks.eq("ls without a path is an error", (socket.last["m"], code_of(socket.last)), (E_ERROR, "invalid_request"))
 
     # -- path bases: `root` works for ls too ---------------------------
     await conn.dispatch({"m": "ls", "id": 112, "d": {"path": "fol", "root": tmp}})
@@ -141,7 +147,9 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("preset read", (socket.last["d"]["name"], socket.last["d"]["content"]), ("a.json", "{}"))
 
     await conn.dispatch({"m": "config_read", "id": 14, "d": {"name": "../secret"}})
-    checks.eq("escaping names are refused", socket.last["m"], E_ERROR)
+    checks.eq("escaping names are refused", (socket.last["m"], code_of(socket.last)), (E_ERROR, "invalid_request"))
+    await conn.dispatch({"m": "config_read", "id": 140, "d": {"name": "gone.json"}})
+    checks.eq("a preset that is not there says so", (socket.last["id"], code_of(socket.last)), (140, "path_not_found"))
 
     await conn.dispatch({"m": "config_delete", "id": 15, "d": {"name": "b.json"}})
     checks.eq("preset delete answers ok", (socket.last["m"], socket.last["id"]), ("ok", 15))
@@ -149,12 +157,20 @@ async def scenario(checks: Checks, tmp: str) -> None:
 
     # -- start validation ----------------------------------------------
     await conn.dispatch({"m": "start", "id": 16, "d": {}})
-    checks.eq("start without a pipeline is refused", socket.last["d"]["message"], "pipeline required")
+    checks.eq("start without a pipeline is refused", code_of(socket.last), "invalid_request")
     checks.eq("…and no run exists", conn.registry.current(), None)
 
     await conn.dispatch({"m": "start", "id": 17, "d": {"pipeline": {"nodes": "nope"}}})
-    checks.true("a broken config is refused", socket.last["d"]["message"].startswith("invalid pipeline config"))
+    checks.eq("a broken config is refused", code_of(socket.last), "invalid_config")
+    checks.true("…in words too", socket.last["d"]["message"].startswith("invalid pipeline config"))
     checks.eq("…and the server is still free", conn.registry.current(), None)
+
+    # an empty path joined onto the root is the root itself: refused before the run
+    wipe = {"nodes": [], "preprocess": [{"type": "cleandir", "options": {"path": " "}}]}
+    await conn.dispatch({"m": "start", "id": 170, "d": {"pipeline": wipe}})
+    checks.eq("an empty path is refused", code_of(socket.last), "path_not_set")
+    checks.eq("…pointing at the entry", socket.last["d"]["failure"]["at"], {"section": "preprocess", "index": 0, "node": "cleandir"})
+    checks.eq("…and no run exists", conn.registry.current(), None)
 
     # -- one run, two watchers ------------------------------------------
     await conn.dispatch({"m": "start", "id": 18, "d": {"pipeline": QUICK}})
@@ -165,13 +181,13 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("…and the registry holds it", conn.registry.current() is not None and conn.registry.current().run_id, run_id)
 
     await conn.dispatch({"m": "start", "id": 19, "d": {"pipeline": QUICK}})
-    checks.eq("start while owning a run is refused", socket.last["d"]["message"], "запуск уже идёт")
+    checks.eq("start while owning a run is refused", code_of(socket.last), "already_running")
 
     # a second connection shares the registry, like two sockets of one server
     watcher = Connection(FakeSocket(), conn.gate, registry=conn.registry)
     await watcher.dispatch({"m": "start", "id": 20, "d": {"pipeline": QUICK}})
     busy = watcher.ws.last
-    checks.eq("a second run is refused", busy["d"]["message"], "worker busy")
+    checks.eq("a second run is refused", (busy["d"]["message"], code_of(busy)), ("worker busy", "busy"))
     checks.eq("…naming the run in flight", busy["d"].get("run_id"), run_id)
 
     await watcher.dispatch({"m": "status", "id": 21, "d": {}})
@@ -202,12 +218,12 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("…with its result", retained["d"]["result"]["ok"], True)
 
     await conn.dispatch({"m": "status", "id": 24, "d": {"run_id": "nope"}})
-    checks.eq("an unknown run_id is an error", (socket.last["m"], "unknown run_id" in socket.last["d"]["message"]), ("error", True))
+    checks.eq("an unknown run_id is an error", (socket.last["m"], code_of(socket.last)), ("error", "unknown_run"))
     await conn.dispatch({"m": "attach", "id": 25, "d": {"run_id": "nope"}})
     checks.eq("…for attach too", socket.last["m"], "error")
     fresh = Connection(FakeSocket(), BusyGate())
     await fresh.dispatch({"m": "attach", "id": 26, "d": {}})
-    checks.eq("attach with no active run is an error", fresh.ws.last["d"]["message"], "no active run")
+    checks.eq("attach with no active run is an error", code_of(fresh.ws.last), "no_active_run")
     await fresh.dispatch({"m": "status", "id": 27, "d": {}})
     checks.eq("…while status without runs is idle", (fresh.ws.last["m"], fresh.ws.last["d"]["status"]), ("status", "idle"))
 

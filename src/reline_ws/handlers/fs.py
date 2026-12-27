@@ -16,8 +16,9 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any
 
+from ..errors import Code, RunError
 from ..pipeline import resolve_path
-from ..protocol import E_ERROR, E_LS, error_payload
+from ..protocol import E_LS
 
 if TYPE_CHECKING:
     from ..session import Connection
@@ -74,8 +75,7 @@ def list_directory(
 async def handle_ls(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
     query = d.get("path")
     if not isinstance(query, str) or not query:
-        await conn.reply(request_id, E_ERROR, error_payload("path required"))
-        return
+        raise RunError(Code.INVALID_REQUEST, "path required", reason="path required")
     resolved = resolve_path(query, conn.resolve_root(d.get("root")))
     entries, dirs = await asyncio.to_thread(
         list_directory,

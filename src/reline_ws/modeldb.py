@@ -27,6 +27,7 @@ import os
 import tempfile
 import time
 import urllib.request
+from http.client import HTTPException
 from typing import Any, Callable
 
 logger = logging.getLogger("uvicorn.error")
@@ -173,8 +174,9 @@ class ModelCatalog:
         try:
             body = await asyncio.to_thread(self._fetch, self.url)
             files = parse_files(body)
-        except (ModelDbError, OSError) as exc:
-            # urllib's errors are OSErrors: URLError, HTTPError, timeouts
+        except (ModelDbError, OSError, ValueError, HTTPException) as exc:
+            # urllib's errors are OSErrors (URLError, HTTPError, timeouts), except
+            # for an address it cannot use at all: that is one of the other two
             self.last_error = str(exc) or type(exc).__name__
             logger.warning("model db: %s unavailable: %s", self.url, self.last_error)
             return False

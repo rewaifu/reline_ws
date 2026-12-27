@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Callable
 
 import patoolib
+from patoolib.util import PatoolError
+
+from ..errors import Code, RunError, reason_of
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -94,12 +98,56 @@ def extract(archive: str, outdir: str) -> None:
     """
     staging = f"{outdir}.part"
     shutil.rmtree(staging, ignore_errors=True)
-    patoolib.extract_archive(archive, outdir=staging, verbosity=-1)
-    # the merge starts only once the archive is fully out, so `outdir` never
-    # shows a half-extracted tree
-    os.makedirs(outdir, exist_ok=True)
-    _merge(staging, outdir)
-    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        # never interactive: on an archive with a password the unpacker would sit
+        # on its prompt in the server's terminal, and the run with it, forever
+        patoolib.extract_archive(archive, outdir=staging, verbosity=-1, interactive=False)
+        # the merge starts only once the archive is fully out, so `outdir` never
+        # shows a half-extracted tree
+        os.makedirs(outdir, exist_ok=True)
+        _merge(staging, outdir)
+    except PatoolError as exc:
+        raise _archive_error(archive, outdir, exc) from exc
+    finally:
+        # half an archive left behind would be read as images by the next run
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+#: `could not find an executable program to extract format rar; candidates are rar,unrar,7z`
+_NO_PROGRAM = re.compile(r"could not find an executable program to \w+ format ([\w-]+).*candidates are (.*)")
+#: `Command `['/usr/bin/7z', 'x', '-y', …]' returned non-zero exit status 2`
+_GAVE_UP = re.compile(r"Command `\['([^']+)'.*returned non-zero exit status (-?\d+)", re.DOTALL)
+#: a disk with less than this left is what stopped the unpacker
+_NO_SPACE_BYTES = 1024 * 1024
+
+
+def _archive_error(archive: str, outdir: str, exc: PatoolError) -> RunError:
+    """patool shells out: either the unpacker is not installed on this machine, or
+    it ran and gave up — and then all patool knows is its exit status."""
+    parent = os.path.dirname(outdir) or "."
+    if shutil.disk_usage(parent).free < _NO_SPACE_BYTES:
+        return RunError(
+            Code.DISK_FULL, f"no space left on the disk to unpack {archive}", path=parent
+        )
+    missing = _NO_PROGRAM.search(str(exc))
+    if missing is not None:
+        return RunError(
+            Code.ARCHIVE_TOOL_MISSING,
+            f"no program to unpack {missing[1]} is installed (any of: {missing[2]}): {archive}",
+            path=archive,
+            format=missing[1],
+            tools=missing[2],
+        )
+    gave_up = _GAVE_UP.search(str(exc))
+    return RunError(
+        Code.ARCHIVE_INVALID,
+        f"archive cannot be unpacked: {archive}",
+        path=archive,
+        # the whole command line is noise to a person; the traceback keeps it
+        reason=f"{os.path.basename(gave_up[1])} exited with status {gave_up[2]}"
+        if gave_up is not None
+        else reason_of(exc),
+    )
 
 
 def _dearchive_folder(folder: str, on_step: StepCallback | None) -> None:
@@ -122,16 +170,19 @@ def _dearchive_folder(folder: str, on_step: StepCallback | None) -> None:
             os.remove(obj)
 
 
+def unpacked_folder(archive: str) -> str:
+    """Where an archive ends up: `/data/ch01.zip` -> `/data/ch01`."""
+    return os.path.join(
+        os.path.dirname(archive) or ".", strip_archive_suffixes(os.path.basename(archive))
+    )
+
+
 def dearchive(target: str, on_step: StepCallback | None = None) -> None:
     """Unpack `target` (an archive, or a folder of archives) in place."""
     if os.path.isdir(target):
         _dearchive_folder(target, on_step)
         return
-    parent = os.path.dirname(target) or "."
-    base = strip_archive_suffixes(os.path.basename(target))
-    if not base:
-        raise ValueError(f"unarchive: cannot derive a folder name from {target!r}")
-    outdir = os.path.join(parent, base)
+    outdir = unpacked_folder(target)
     if on_step is not None:
         on_step(os.path.basename(target), False)
     extract(target, outdir)

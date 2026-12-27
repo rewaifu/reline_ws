@@ -46,8 +46,8 @@ def main() -> int:
     checks.eq("map config splits", (len(nodes), len(preprocess)), (1, 1))
     legacy_nodes, legacy_preprocess = split_config([{"type": "level"}])
     checks.eq("legacy flat config still runs", (len(legacy_nodes), legacy_preprocess), (1, []))
-    checks.raises("a non-map config is rejected", ValueError, split_config, "nope")
-    checks.raises("node lists must be lists", ValueError, split_config, {"nodes": "x"})
+    checks.fails("a non-map config is rejected", "invalid_config", split_config, "nope")
+    checks.fails("node lists must be lists", "invalid_config", split_config, {"nodes": "x"})
 
     checks.eq("paths join onto root", resolve_path("in", "/data"), "/data/in")
     checks.eq("absolute paths survive", resolve_path("/data/in", "/data"), "/data/in")
@@ -99,16 +99,6 @@ def main() -> int:
     checks.eq("single word types stay", label_of("upscale"), "Upscale")
 
     # -- a chain that cannot write is refused, not silently green --------
-    def raises_with(name: str, fragment: str, fn: Any, *args: Any) -> None:
-        """`raises`, plus the message: these texts reach the user's run log."""
-        try:
-            fn(*args)
-        except ValueError as exc:
-            assert fragment in str(exc), f"{name}: {exc!r} does not mention {fragment!r}"
-            checks.ok(name)
-            return
-        raise AssertionError(f"{name}: expected ValueError")
-
     work = tempfile.mkdtemp(prefix="reline_ws_steps_")
     source = os.path.join(work, "in")
     target = os.path.join(work, "out")
@@ -117,25 +107,22 @@ def main() -> int:
     reader = {"type": "folder_reader", "options": {"path": source}}
     writer = {"type": "folder_writer", "options": {"path": target}}
 
-    raises_with("a chain without a writer is refused", "no writer", PipelineWs.build, [reader])
-    raises_with("a chain without a reader is refused", "no reader", PipelineWs.build, [writer])
-    raises_with(
-        "a missing postprocess source folder is refused by name",
-        "postprocess source folder does not exist",
-        PipelineWs.build,
-        [reader, writer],
-        [
-            {
-                "type": "psd_postprocess",
-                "options": {
-                    "path": target,
-                    "source_path": os.path.join(work, "nope"),
-                    "fit": "original",
-                    "delete_originals": False,
-                },
-            }
-        ],
-    )
+    error = checks.fails("a chain without a writer is refused", "no_writer", PipelineWs.build, [reader])
+    checks.eq("…pointing at the reader whose images go nowhere", error.at, {"section": "nodes", "index": 0, "node": "folder_reader"})
+    checks.fails("a chain without a reader is refused", "no_reader", PipelineWs.build, [writer])
+    checks.fails("a writer above the reader does not count", "no_writer", PipelineWs.build, [writer, reader])
+    backgrounds = {
+        "type": "psd_postprocess",
+        "options": {
+            "path": target,
+            "source_path": os.path.join(work, "nope"),
+            "fit": "original",
+            "delete_originals": False,
+        },
+    }
+    error = checks.fails("a missing backgrounds folder is refused", "path_not_found", PipelineWs.build, [reader, writer], [backgrounds])
+    checks.eq("…by name", error.params["path"], os.path.join(work, "nope"))
+    checks.eq("…and place", error.at, {"section": "postprocess", "index": 0, "node": "psd_postprocess"})
     checks.eq("a reader with a writer passes", len(PipelineWs.build([reader, writer]).steps), 2)
     checks.eq("nothing to chain is not an error here", len(PipelineWs.build([]).steps), 0)
 

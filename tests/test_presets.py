@@ -11,14 +11,14 @@ import tempfile
 import threading
 import time
 
-from _harness import Checks, finish
+from _harness import Checks, finish, no_access
 
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs
 from reline_ws.protocol import E_CONFIG_LIST, E_CONFIG_WRITE, E_ERROR
 from reline_ws.server import watch_loop_lag
 from reline_ws.session import Connection
-from test_session import FakeSocket
+from test_session import FakeSocket, code_of
 
 
 class Records(logging.Handler):
@@ -36,7 +36,7 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await bare.dispatch({"m": "config_list", "id": 1, "d": {}})
     checks.eq("without a presets dir the list says it is disabled", (bare.ws.last["m"], bare.ws.last["d"]), (E_CONFIG_LIST, {"entries": [], "enabled": False}))
     await bare.dispatch({"m": "config_write", "id": 2, "d": {"name": "a.json", "content": "{}"}})
-    checks.eq("…and a write is an error, not a silent no-op", bare.ws.last["m"], E_ERROR)
+    checks.eq("…and a write is an error, not a silent no-op", (bare.ws.last["m"], code_of(bare.ws.last)), (E_ERROR, "presets_off"))
 
     # -- a folder from the deployment, created on the first write ---------------
     folder = os.path.join(tmp, "presets")
@@ -75,6 +75,22 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await conn.dispatch({"m": "config_delete", "id": 11, "d": {"name": "user-1.json"}})
     await conn.dispatch({"m": "config_list", "id": 12, "d": {}})
     checks.eq("a deleted preset is gone from the list", conn.ws.last["d"]["entries"], [])
+
+    # -- a folder that takes no files: it is named, not the writer's temp file ---
+    await conn.dispatch({"m": "config_write", "id": 20, "d": {"name": "kept.json", "content": "{}"}})
+    if no_access(folder):
+        await conn.dispatch({"m": "config_write", "id": 21, "d": {"name": "new.json", "content": "{}"}})
+        failure = conn.ws.last["d"]["failure"]
+        checks.eq("a read-only presets folder is named", (failure["code"], failure["params"]), ("no_permission", {"path": folder}))
+        await conn.dispatch({"m": "config_delete", "id": 22, "d": {"name": "kept.json"}})
+        failure = conn.ws.last["d"]["failure"]
+        checks.eq("…and so is the preset it will not let go", (failure["code"], failure["params"]), ("no_permission", {"path": os.path.join(folder, "kept.json")}))
+    os.chmod(folder, 0o755)
+    os.mkdir(os.path.join(folder, "taken.json"))
+    await conn.dispatch({"m": "config_write", "id": 23, "d": {"name": "taken.json", "content": "{}"}})
+    failure = conn.ws.last["d"]["failure"]
+    checks.eq("a folder in the preset's place is named by the preset", (failure["code"], failure["params"]), ("path_conflict", {"path": os.path.join(folder, "taken.json")}))
+    checks.eq("…and no temp file is left behind", [name for name in os.listdir(folder) if name.endswith(".tmp") and name != ".preset-x.tmp"], [])
 
     # -- a relative folder lands under the launch root --------------------------
     rooted = Connection(FakeSocket(), BusyGate(), root=tmp, presets_dir="saved")

@@ -171,6 +171,36 @@ async def resume(checks: Checks, tmp: str, endpoint: str, log_path: str) -> None
     written = len(sorted(os.listdir(target)))
     checks.eq("…and the detached batch ran to the end", written, ABANDON_IMAGES)
 
+
+
+async def no_gpu(checks: Checks, tmp: str, endpoint: str) -> None:
+    """Upscale on a machine without CUDA and without the permission to use the CPU.
+    `reline` says so with a bare `BaseException`: it used to slip through every
+    `except Exception`, so no `done` ever came and every later start was refused as
+    `worker busy` until somebody restarted the server."""
+    source = os.path.join(tmp, "in")
+    nodes = [
+        {"type": "folder_reader", "options": {"path": source, "mode": "rgb", "recursive": False}},
+        {"type": "upscale", "options": {"model": "/models/4x_any.pth", "tiler": "max"}},
+        {"type": "folder_writer", "options": {"path": os.path.join(tmp, "out_gpu"), "format": "png"}},
+    ]
+    async with websockets.connect(endpoint, max_size=None) as ws:
+        await send(ws, {"m": "start", "id": 70, "d": {"pipeline": pipeline(nodes)}})
+        done = (await read_until_done(ws))[-1]["d"]
+        checks.eq("an upscale without CUDA fails instead of hanging", (done["ok"], done["failure"]["code"]), (False, "cuda_unavailable"))
+        checks.eq("…pointing at the node", done["failure"]["at"], {"section": "nodes", "index": 1, "node": "upscale"})
+        checks.eq("…and saying what the runner runs on", done["failure"]["env"]["device"], "cpu")
+
+        await send(ws, {"m": "status", "id": 71, "d": {"run_id": done["run_id"]}})
+        kept = (await read_frame(ws))["d"]
+        checks.eq("a client that comes back later still learns why", (kept["status"], kept["result"]["failure"]["code"]), ("failed", "cuda_unavailable"))
+
+        del nodes[1]
+        await send(ws, {"m": "start", "id": 72, "d": {"pipeline": pipeline(nodes)}})
+        done = (await read_until_done(ws))[-1]["d"]
+        checks.eq("the server is free for the next run", done["ok"], True)
+
+
 async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
     source = os.path.join(tmp, "in")
     target = os.path.join(tmp, "out")
@@ -447,6 +477,8 @@ def main() -> int:
             "RELINE_MODELS_DB_URL": "",
             "RELINE_CACHE_DIR": os.path.join(tmp, "cache"),
             "RELINE_PRESETS_DIR": "presets",
+            # the same machine for everybody: a GPU would change `no_gpu`
+            "CUDA_VISIBLE_DEVICES": "",
         },
         stdout=log_file,
         stderr=subprocess.STDOUT,
@@ -458,6 +490,10 @@ def main() -> int:
             raise AssertionError(f"server did not start on port {port}:\n{read_log(log_path)}")
         checks.ok("the server answers on the endpoint")
         asyncio.run(scenario(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        asyncio.run(no_gpu(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        log = read_log(log_path)
+        checks.true("a failed run is in the log with its code and place", "[cuda_unavailable]" in log and "nodes[1] upscale" in log)
+        checks.true("…next to what the machine runs", "runs on version " in log)
         # Deployment probes, the ones a 502 hunt needs: `/health` proves the
         # origin is alive, and a plain GET on `/run` is 404 because the route
         # only speaks the WebSocket upgrade.
@@ -466,6 +502,7 @@ def main() -> int:
             checks.eq("health answers 200", health.status_code, 200)
             checks.eq("…with the version", health.json()["ok"], True)
             checks.eq("…and the launch root it reads from", health.json()["root"], os.path.join(tmp, "base"))
+            checks.eq("…and what it runs on", {"python", "torch", "reline", "device"} <= health.json()["env"].keys(), True)
             checks.eq("…including a relative models folder", health.json()["models"], os.path.join(tmp, "base", "weights"))
             checks.eq("…and the presets folder under the same root", health.json()["presets"], os.path.join(tmp, "base", "presets"))
             # the page reads /health from another origin: without CORS it could not
@@ -481,7 +518,7 @@ def main() -> int:
         time.sleep(0.5)
         tail = read_log(log_path)[marker:]
         checks.true("a vanished client is logged as detached", "client detached" in tail)
-        checks.eq("…never as a pipeline error", "pipeline error" in tail, False)
+        checks.eq("…never as a failed run", " failed after " in tail, False)
     finally:
         server.terminate()
         try:

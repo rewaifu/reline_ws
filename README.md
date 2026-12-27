@@ -16,6 +16,9 @@ uv pip install -e .
 .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
+`uv sync` instead of the first two lines installs exactly the versions in `uv.lock`;
+`uv pip install -e .` takes the newest ones that fit.
+
 Launch parameters — where this machine reads and writes:
 
 | Flag        | Environment          | Default           | Meaning                                                          |
@@ -33,10 +36,50 @@ Launch parameters — where this machine reads and writes:
 
 `GET /health` reports them back (`"root"`, `"models"`, `"presets"`, and `"model_db"` — how
 many models are known, when they were fetched, the last error), so which folder
-a deployment is using is one curl away.
+a deployment is using is one curl away. `"env"` adds what it runs on: versions of
+Python, torch, reline, pepeline, resselt, and whether there is a GPU.
 
 One run at a time across all connections (GPU-bound work): a second `start`
 answers `error {"worker busy"}`.
+
+## When something fails
+
+A failure must neither hang the runner nor reach the user as noise like `'nope'`. Whatever a
+worker thread raises leaves it as an `errors.RunError`, and the client gets it as `failure` in the
+`done` (a run) or `error` (a request) frame:
+
+| Field    | What it is                                                                                   |
+| -------- | -------------------------------------------------------------------------------------------- |
+| `code`   | a stable name (`no_permission`, `cuda_unavailable`, `model_invalid`…): the UI translates it and says what to do |
+| `params` | what that text needs: the folder, the model, the HTTP status                                 |
+| `at`     | the node — numbered as in the config the user sees, switched-off ones included — the image, how far the run got |
+| `detail` | the original traceback                                                                       |
+| `env`    | the same as on `/health` (runs only)                                                         |
+
+The table of codes is in `WS_API.md`. The log says the same in one line, with the traceback under it:
+
+```
+INFO:     runs on version 0.2.0, python 3.14.10, platform macOS-26.6-arm64, reline 1.5.3, …, device cpu
+INFO:     run 5f0a2c51d7be started: folder_reader > upscale > folder_writer | cleandir
+ERROR:    run 5f0a2c51d7be failed after 3.1s [no_permission]: no permission: /data/out (nodes[2] folder_writer, image ch01/003, 2/40 done)
+```
+
+A run that finished but had to skip something — pages nobody could read, files `cleandir` could not
+remove, PSDs that did not work out — says so in `done.warnings`, in the same shape.
+
+Two rules for whoever changes this code:
+
+* call third-party code through `errors.in_worker` / `errors.located`, never under a bare
+  `except Exception`: `reline` without CUDA raises a plain `BaseException`, and a Rust panic in
+  `pepeline` (a full disk, a folder without write permission) is not an `Exception` either. Both used
+  to end the job without a `done` and leave the server `busy` until a restart;
+* a new code goes to `errors.Code`, to the table in `WS_API.md` and, as text, to the UI. One that is
+  already out is never renamed: older clients know it by name.
+
+What is refused before anything runs: an upscale this machine may not do (before its model is
+downloaded), an empty path (joined onto `--root` it would *be* the root), a preprocessor this version
+does not know, and `cleandir` on a folder that holds the root, the models or the images the run is
+about to read.
 
 ## Presets
 
@@ -153,13 +196,13 @@ one line and nothing else:
 INFO:     client detached: run continues (write failed: WebSocketDisconnect)
 ```
 
-No `pipeline error` traceback — a dead socket is not a broken pipeline — and no
+No `run … failed` line — a dead socket is not a broken pipeline — and no
 `done` frame to a socket nobody is reading. The outcome is retained for 5
 minutes, so a client that dropped at 99 % can still read it via
 `status {run_id}`. A reconnect is `status` → `attach {run_id}`, never a second
 `start`: while the old run lives, a repeat earns `worker busy {run_id}` naming
 the run to attach to. A *real* failure on a live socket is still loud:
-traceback in the log, `done {ok: false, error}` on the wire.
+traceback in the log, `done {ok: false, error, failure}` on the wire.
 
 ### Reading the public answer
 
@@ -193,8 +236,11 @@ src/reline_ws/
   modeldb.py               the model list: fetch, disk copy, refresh rules
   runs.py                  server-wide run registry (attach/status, 5-min retain)
   protocol.py              envelope `{m, id, d}`: pack/unpack, payload builders
+  errors.py                named failures: codes, classification, `in_worker`
+  environment.py           versions and device, for `/health` and failed runs
   progress.py              bar windows, stage/rate/ETA accounting, throttling
   pipeline.py              config split, node plan, the image loop
+  postprocess.py           PSD pass over a writer's output
   preprocess/
     __init__.py            orchestration + progress of the preprocess section
     models.py              model install / download / archive search
@@ -205,7 +251,7 @@ src/reline_ws/
     configs.py             config_list / config_read / config_delete
     model_db.py            models (the model list)
   gate.py                  the exclusive-run gate
-  patches.py               fix for an upstream reline bug (see below)
+  patches.py               fixes for upstream bugs (see below)
 tests/                     script tests, `python tests/run.py`
 ```
 
@@ -248,7 +294,8 @@ Findings of the review that shaped the code:
   longer parses JSON for every start.
 * **The busy flag is released in a `finally`.** It used to leak: an exception
   in the job (or a client that vanished mid-run) left the server permanently
-  "busy" until a restart.
+  "busy" until a restart — first any exception, later still the ones that are
+  not an `Exception` (see [When something fails](#when-something-fails)).
 * **A failed run can no longer report success.** The old job sent `error` and
   then `done {ok: true}`, which made the UI replace the error it had just shown.
 * **Disabled nodes are not executed.** The UI marks them with `meta.disabled`;
@@ -264,15 +311,25 @@ Findings of the review that shaped the code:
   missing on the runner finished with zero images and a green `done`. The
   folder is checked after the preprocessors ran (an `unarchive` legitimately
   creates its own) and the error carries the resolved path.
-* **Zero images is a failure.** If every reader of a pipeline comes up empty,
-  the run ends with `no images found in: <paths>` instead of a success over
-  nothing.
+* **Zero images is a failure.** If every reader of a pipeline comes up empty —
+  no files, or none that can be read — the run ends with `no_images` or
+  `images_unreadable` instead of a success over nothing.
 * **Downloads report bytes and speed** through a streaming copy, so a 300 MB
-  model shows real progress instead of a frozen stage.
+  model shows real progress instead of a frozen stage. A model gets its name in
+  the models folder only when all of it is there: a download that was cut short
+  used to count as installed on every later run.
 
-## Upstream patch
+## Upstream patches
 
-`patches.py` replaces `ImageIterator.__next__`: upstream does not advance the
-cursor when a file fails to decode, so `next()` returns `None` forever and the
-loop spins on one broken image. The patch is applied once by `server.create_app()`
-and covered by the tests; it can go away when upstream fixes it.
+`patches.py` replaces two methods that kept a run from ever ending. They are applied
+once by `server.create_app()` and covered by the tests; each can go away when
+upstream fixes it.
+
+* `reline`, `ImageIterator.__next__`: the cursor does not advance when a file fails
+  to decode, so `next()` returns `None` forever and the loop spins on one broken
+  image. The patch also remembers those files, so the run can name the pages it had
+  to skip.
+* `resr`, `MaxTileSize.split`: with the `max` tiler a lack of video memory halves
+  the tile, and the next attempt starts from the full size again — forever. The
+  patch keeps the smaller size, for this image and every next one, and fails the run
+  with `out_of_memory` when there is nothing left to halve.

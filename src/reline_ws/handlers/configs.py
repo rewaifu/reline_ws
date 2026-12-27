@@ -5,7 +5,8 @@ Presets live flat inside one folder: the deployment's `RELINE_PRESETS_DIR`
 only when it is a plain file name: anything nested or escaping the folder
 (`../`, `/`) is rejected before touching the filesystem. Without a folder
 there is nothing to save to: `config_list` says `enabled: false` and the other
-methods answer an error, so a client can tell "no disk here" from "no presets".
+methods answer `presets_off`, so a client can tell "no disk here" from "no
+presets". What the filesystem refuses is raised as it is: `dispatch` names it.
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ import os
 import tempfile
 from typing import TYPE_CHECKING, Any
 
-from ..protocol import E_CONFIG_LIST, E_CONFIG_READ, E_CONFIG_WRITE, E_ERROR, error_payload
+from ..errors import Code, RunError
+from ..protocol import E_CONFIG_LIST, E_CONFIG_READ, E_CONFIG_WRITE
 
 if TYPE_CHECKING:
     from ..session import Connection
@@ -56,17 +58,36 @@ def write_text(path: str, content: str) -> None:
     not at all (a crash mid-write must not leave half a preset)."""
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".preset-", suffix=".tmp", dir=directory)
+    tmp: str | None = None
     try:
+        fd, tmp = tempfile.mkstemp(prefix=".preset-", suffix=".tmp", dir=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
         # mkstemp is private (0600); a preset is a plain file other tools may read
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
+    except BaseException as exc:
+        if isinstance(exc, OSError):
+            # the temp file means nothing to a person: name the folder that would
+            # not take it, or the preset that could not be written
+            exc.filename = directory if tmp is None else path
+        if tmp is not None and os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+
+def _preset_path(conn: "Connection", name: Any) -> str:
+    """The file a request is about."""
+    if conn.configs_dir is None:
+        raise RunError(Code.PRESETS_OFF, "this runner keeps no presets: it has no --presets-dir")
+    path = config_path(conn.configs_dir, name)
+    if path is None:
+        raise _invalid("name must be a plain file name")
+    return path
+
+
+def _invalid(reason: str) -> RunError:
+    return RunError(Code.INVALID_REQUEST, reason, reason=reason)
 
 
 async def handle_list(conn: "Connection", request_id: int, _d: dict[str, Any]) -> None:
@@ -79,46 +100,23 @@ async def handle_list(conn: "Connection", request_id: int, _d: dict[str, Any]) -
 
 
 async def handle_read(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = config_path(conn.configs_dir, d.get("name"))
-    if path is None:
-        await conn.reply(request_id, E_ERROR, error_payload("name required (and configs dir set)"))
-        return
-    try:
-        content = await asyncio.to_thread(read_text, path)
-    except OSError as exc:
-        await conn.reply(request_id, E_ERROR, error_payload(str(exc)))
-        return
+    path = _preset_path(conn, d.get("name"))
+    content = await asyncio.to_thread(read_text, path)
     await conn.reply(request_id, E_CONFIG_READ, {"name": d["name"], "content": content})
 
 
 async def handle_write(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = config_path(conn.configs_dir, d.get("name"))
+    path = _preset_path(conn, d.get("name"))
     content = d.get("content")
-    if path is None:
-        await conn.reply(request_id, E_ERROR, error_payload("name required (and presets dir set)"))
-        return
     if not isinstance(content, str):
-        await conn.reply(request_id, E_ERROR, error_payload("content must be a string"))
-        return
+        raise _invalid("content must be a string")
     if len(content.encode("utf-8")) > MAX_CONFIG_BYTES:
-        await conn.reply(request_id, E_ERROR, error_payload("content is too large"))
-        return
-    try:
-        await asyncio.to_thread(write_text, path, content)
-    except OSError as exc:
-        await conn.reply(request_id, E_ERROR, error_payload(str(exc)))
-        return
+        raise _invalid("content is too large")
+    await asyncio.to_thread(write_text, path, content)
     await conn.reply(request_id, E_CONFIG_WRITE, {"name": d["name"]})
 
 
 async def handle_delete(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = config_path(conn.configs_dir, d.get("name"))
-    if path is None:
-        await conn.reply(request_id, E_ERROR, error_payload("name required (and configs dir set)"))
-        return
-    try:
-        await asyncio.to_thread(os.remove, path)
-    except OSError as exc:
-        await conn.reply(request_id, E_ERROR, error_payload(str(exc)))
-        return
+    path = _preset_path(conn, d.get("name"))
+    await asyncio.to_thread(os.remove, path)
     await conn.reply(request_id, "ok")

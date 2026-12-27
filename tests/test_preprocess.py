@@ -66,7 +66,8 @@ def main() -> int:
             os.path.basename(install_model(models, "4x_c", "file://" + raw)),
             "4x_c.safetensors",
         )
-        checks.raises("missing model without url raises", ValueError, install_model, models, "4x_missing", None)
+        error = checks.fails("a missing model without a url is an error", "model_not_found", install_model, models, "4x_missing", None)
+        checks.eq("…that names the model", error.params["model"], "4x_missing")
 
         nodes = [
             {"type": "upscale", "options": {"model": "4x_b", "dtype": "F32"}},

@@ -10,10 +10,12 @@ leave the server marked busy. The job always ends in a `finally` that retains
 the outcome and releases the gate — a crashed pipeline, a stopped run or an
 abandoned socket all free the server for the next start.
 
-Failure contract: an exception anywhere in the run produces
-`done {ok: false, error}` — never a successful `done`. The UI keeps errors in
-its run log, and a lying "готово" right after an error was exactly the bug
-that made error messages appear to vanish.
+Failure contract: an exception anywhere in the run — a bare `BaseException` or
+a Rust panic included — produces `done {ok: false, error, failure}`, never a
+successful `done` and never silence. `failure` says what broke and where in a form
+a client can translate (`errors.py`), `failure.env` what this machine runs. The UI
+keeps errors in its run log, and a lying "готово" right after an error was exactly
+the bug that made error messages appear to vanish.
 
 Session contract: the run is owned by the registry, not by the socket that
 started it. A dead socket only unsubscribes; the job keeps going, and a
@@ -25,19 +27,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
-from ..pipeline import PipelineWs
+from ..environment import environment
+from ..errors import Code, RunError, explain, in_worker
+from ..pipeline import PipelineWs, check_device, sources_of
 from ..preprocess import MODELS_DIR, run_preprocessors
 from ..progress import Phase, ProgressTracker, pipeline_windows, preprocess_windows
 from ..protocol import (
     E_ACCEPTED,
     E_ATTACHED,
     E_DONE,
-    E_ERROR,
     E_STATUS,
     done_payload,
-    error_payload,
 )
 from ..runs import BusyError, RunRecord, RunRegistry
 
@@ -47,31 +50,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger("uvicorn.error")
 
 
-def _busy_reply(record: RunRecord | None) -> dict[str, Any]:
-    payload = error_payload("worker busy")
-    if record is not None:
-        payload["run_id"] = record.run_id
-    return payload
-
-
 async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
     if conn.owned is not None:
         record = conn.registry.get(conn.owned)
         if record is not None and record.status == "running":
-            await conn.reply(request_id, E_ERROR, error_payload("запуск уже идёт"))
-            return
+            raise RunError(Code.ALREADY_RUNNING, "this connection already has a run in progress")
         conn.owned = None
     raw_pipeline = d.get("pipeline")
     if raw_pipeline is None:
-        await conn.reply(request_id, E_ERROR, error_payload("pipeline required"))
-        return
+        raise RunError(Code.INVALID_REQUEST, "pipeline required", reason="pipeline required")
+    root = conn.resolve_root(d.get("root"))
     try:
-        root = conn.resolve_root(d.get("root"))
         nodes, preprocess, postprocess = PipelineWs.prepare_config(raw_pipeline, root)
     except Exception as exc:
-        logger.debug("invalid pipeline config: %s", exc)
-        await conn.reply(request_id, E_ERROR, error_payload(f"invalid pipeline config: {exc}"))
-        return
+        raise explain(exc, fallback=Code.INVALID_CONFIG)
     # both path bases come from `start` and are optional: absent `root` keeps
     # absolute/relative paths exactly as the config wrote them, absent `models`
     # keeps the server-wide folder (`RELINE_MODELS_DIR`).
@@ -79,15 +71,19 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
     try:
         record = conn.registry.start(request_id)
     except BusyError as exc:
-        other = conn.registry.get(exc.run_id) if exc.run_id else conn.registry.current()
-        await conn.reply(request_id, E_ERROR, _busy_reply(other))
+        # `run_id` sits next to the message: that is where a client that knows no
+        # codes looks for the run to attach to
+        await conn.refuse(
+            request_id,
+            RunError(Code.BUSY, "worker busy"),
+            **({"run_id": exc.run_id} if exc.run_id else {}),
+        )
         return
     try:
         conn.prepare_configs_dir(d.get("configs"))
-    except OSError as exc:
+    except OSError:
         conn.registry.abort(record)
-        await conn.reply(request_id, E_ERROR, error_payload(f"cannot prepare configs dir: {exc}"))
-        return
+        raise
     conn.owned = record.run_id
     conn.registry.attach(conn, record, request_id)
     await conn.reply(request_id, E_ACCEPTED, {"run_id": record.run_id})
@@ -119,8 +115,7 @@ async def handle_status(conn: "Connection", request_id: int, d: dict[str, Any]) 
     if isinstance(raw, str) and raw:
         record = conn.registry.get(raw)
         if record is None:
-            await conn.reply(request_id, E_ERROR, error_payload("unknown run_id"))
-            return
+            raise RunError(Code.UNKNOWN_RUN, "unknown run_id")
         await conn.reply(request_id, E_STATUS, conn.registry.snapshot(record))
         return
     record = conn.registry.current() or conn.registry.retained()
@@ -135,10 +130,8 @@ async def handle_attach(conn: "Connection", request_id: int, d: dict[str, Any]) 
     record = conn.registry.get(raw) if isinstance(raw, str) and raw else conn.registry.current()
     if record is None:
         if isinstance(raw, str) and raw:
-            await conn.reply(request_id, E_ERROR, error_payload("unknown run_id"))
-        else:
-            await conn.reply(request_id, E_ERROR, error_payload("no active run"))
-        return
+            raise RunError(Code.UNKNOWN_RUN, "unknown run_id")
+        raise RunError(Code.NO_ACTIVE_RUN, "no active run")
     # an attach remembers the run as "ours" when we are not already busy with
     # our own: `stop` without a `run_id` then stops the watched run
     if conn.owned is None or conn.registry.get(conn.owned) is None:
@@ -156,49 +149,102 @@ async def _run_job(
     models_dir: str,
     root: str | None,
 ) -> None:
+    """The run's task. However the work ends, the watchers get their `done` and the
+    gate opens: a run that dies without either blocks the server until a restart."""
+
     async def publish(method: str, payload: dict[str, Any] | None) -> None:
         await registry.publish(record, method, payload)
 
     tracker = ProgressTracker(publish, record.request_id)
-    cancelled = False
-    error_text: str | None = None
-    try:
-        if not nodes and not preprocess and not postprocess:
-            raise ValueError("pipeline is empty: nothing to do")
-        # Two phases, two bars: the preprocessors fill the bar from 0 %, and
-        # `begin_phase` resets it once they are through, so a long download
-        # does not eat the image loop's scale.
-        if preprocess:
-            await tracker.begin_phase(Phase.PREPROCESS)
-            keep_going = await run_preprocessors(
-                preprocess,
-                nodes,
-                root,
-                tracker,
-                preprocess_windows(preprocess),
-                record.cancel_event,
-                models_dir,
-            )
-            cancelled = not keep_going
-        if not cancelled:
-            await tracker.begin_phase(Phase.PROCESS)
-            read_window, image_window = pipeline_windows()
-            # `build` constructs every node, and an upscale node loads its model
-            # (disk, CUDA init) right there: seconds of blocking work. On the
-            # event loop it froze the heartbeat and every other socket — the
-            # client then gave the connection up as dead exactly when a run
-            # started, and could not redial until the load was over.
-            pipeline = await asyncio.to_thread(PipelineWs.build, nodes, postprocess)
-            cancelled = not await pipeline.run(tracker, record.cancel_event, read_window, image_window)
-        if not cancelled:
-            await tracker.finish()
-    except Exception as exc:
-        logger.exception("pipeline error")
-        error_text = str(exc) or type(exc).__name__
-    status = "cancelled" if cancelled else ("failed" if error_text else "done")
-    outcome = done_payload(ok=error_text is None and not cancelled, cancelled=cancelled, error=error_text)
+    began = time.monotonic()
+    logger.info("run %s started: %s", record.run_id, _outline(nodes, preprocess, postprocess))
+    status = "failed"
+    outcome = done_payload(ok=False, error="the run was interrupted")
     outcome["run_id"] = record.run_id
-    # Terminal frame first: `finish` unsubscribes the watchers, so publishing
-    # after it would deliver `done` to nobody — exactly the silent-run bug.
-    await registry.publish(record, E_DONE, dict(outcome))
-    registry.finish(record, status, outcome)
+    try:
+        error: RunError | None = None
+        try:
+            finished = await _work(
+                record, tracker, nodes, preprocess, postprocess, models_dir, root
+            )
+            status = "done" if finished else "cancelled"
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise  # the server is going down: there is nobody left to tell
+        except BaseException as exc:
+            error = explain(exc)
+        seconds = time.monotonic() - began
+        if error is None:
+            outcome = done_payload(
+                ok=status == "done", cancelled=status == "cancelled", warnings=tracker.warnings
+            )
+            logger.info("run %s %s in %.1fs", record.run_id, status, seconds)
+        else:
+            logger.error(
+                "run %s failed after %.1fs [%s]: %s",
+                record.run_id,
+                seconds,
+                error.code.value,
+                error.line(),
+                exc_info=error.__cause__,
+            )
+            failure = error.payload()
+            failure["env"] = await asyncio.to_thread(environment)
+            outcome = done_payload(
+                ok=False, error=error.line(), failure=failure, warnings=tracker.warnings
+            )
+        outcome["run_id"] = record.run_id
+        # Terminal frame first: `finish` unsubscribes the watchers, so publishing
+        # after it would deliver `done` to nobody — exactly the silent-run bug.
+        await registry.publish(record, E_DONE, dict(outcome))
+    finally:
+        registry.finish(record, status, outcome)
+
+
+async def _work(
+    record: RunRecord,
+    tracker: ProgressTracker,
+    nodes: list[dict],
+    preprocess: list[dict],
+    postprocess: list[dict],
+    models_dir: str,
+    root: str | None,
+) -> bool:
+    """Both phases of a run. Returns False when it was cancelled."""
+    if not nodes and not preprocess and not postprocess:
+        raise RunError(Code.EMPTY_PIPELINE, "pipeline is empty: nothing to do")
+    await in_worker(check_device, nodes)
+    # Two phases, two bars: the preprocessors fill the bar from 0 %, and
+    # `begin_phase` resets it once they are through, so a long download
+    # does not eat the image loop's scale.
+    if preprocess:
+        await tracker.begin_phase(Phase.PREPROCESS)
+        keep_going = await run_preprocessors(
+            preprocess,
+            nodes,
+            root,
+            tracker,
+            preprocess_windows(preprocess),
+            record.cancel_event,
+            models_dir,
+            await in_worker(sources_of, nodes, postprocess),
+        )
+        if not keep_going:
+            return False
+    await tracker.begin_phase(Phase.PROCESS)
+    read_window, image_window = pipeline_windows()
+    # `build` constructs every node, and an upscale node loads its model
+    # (disk, CUDA init) right there: seconds of blocking work. On the
+    # event loop it froze the heartbeat and every other socket — the
+    # client then gave the connection up as dead exactly when a run
+    # started, and could not redial until the load was over.
+    pipeline = await in_worker(PipelineWs.build, nodes, postprocess)
+    if not await pipeline.run(tracker, record.cancel_event, read_window, image_window):
+        return False
+    await tracker.finish()
+    return True
+
+
+def _outline(*sections: list[dict]) -> str:
+    """The run in one log line: `folder_reader > upscale > folder_writer | download`."""
+    chains = (" > ".join(str(item.get("type")) for item in items) for items in sections)
+    return " | ".join(chain for chain in chains if chain) or "empty"

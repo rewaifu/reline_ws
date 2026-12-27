@@ -12,18 +12,24 @@ Pairing is by file stem (name without extension):
 1. images whose stem exists on both sides pair up first;
 2. leftovers pair in OS-like (natural) order — `img2` before `img10` — until
    either side runs out: a stem missing on either side is skipped quietly.
+
+A PSD that could not be composed, or no pairs at all, does not fail the run — the
+flat images are already written — but the user is told (`done.warnings`). What
+would fail every next file the same way (no space, no permission) does fail it.
 """
 
 import asyncio
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from .errors import MAX_NAMES, Code, RunError, abandon, explain, in_worker
 from .progress import ProgressTracker, Stage, Window
 
 logger = logging.getLogger("uvicorn.error")
+
 
 def _pepeline() -> Any:
     """pepeline with PSD compose (1.3+): imported late so the pairing logic
@@ -102,6 +108,12 @@ class PostState:
 
     done: int = 0
     total: int = 0
+    #: stems whose PSD could not be composed
+    skipped: list[str] = field(default_factory=list)
+
+
+#: not about one file: the next PSD would fail the same way
+_HOPELESS = (Code.DISK_FULL, Code.NO_PERMISSION, Code.STORAGE_LOST, Code.OUT_OF_MEMORY)
 
 
 def _run_postprocess(
@@ -123,6 +135,7 @@ def _run_postprocess(
     fit_by_name = {name.lower(): member for name, member in vars(overlay_fit).items() if not name.startswith("_")}
     fit = fit_by_name.get(str(fit_name).lower(), overlay_fit.Original)
     for stem, processed_path, original_path in pairs:
+        psd_path = os.path.join(psd_dir, f"{stem}.psd")
         try:
             background = read(processed_path, ImgColor.RGB, ImgFormat.U8)
             foreground = read(original_path, ImgColor.RGB, ImgFormat.U8)
@@ -135,13 +148,17 @@ def _run_postprocess(
             compose_psd(
                 background,
                 foreground,
-                os.path.join(psd_dir, f"{stem}.psd"),
+                psd_path,
                 fit=fit,
                 fit_width=bw,
                 fit_height=bh,
             )
-        except Exception as exc:
-            logger.warning("postprocess: %s skipped: %s", stem, exc)
+        except BaseException as exc:  # a Rust panic is not an `Exception`
+            error = explain(exc, path=psd_path)
+            if error.code in _HOPELESS:
+                raise error from exc
+            logger.warning("postprocess: %s skipped: %s", stem, error)
+            state.skipped.append(stem)
             continue
         # the PSD now holds the layer: the flat file it was composed from can
         # go when the node asked for it (the processed flat, never the source)
@@ -161,19 +178,50 @@ async def run_postprocess(
     processed_dir: str,
     source_dir: str,
     fit_name: str,
-    delete_originals: bool = False,
+    delete_originals: bool,
+    at: dict[str, Any],
 ) -> bool:
-    """Compose PSDs for one writer's output. Returns False when cancelled."""
+    """Compose PSDs for one writer's output. Returns False when cancelled.
+
+    `at` is the place of the config entry, for whatever goes wrong here."""
     state = PostState()
     await tracker.open_stage(Stage.PROCESS, window, label=label, node="psd_compose")
     task = asyncio.create_task(
-        asyncio.to_thread(_run_postprocess, state, processed_dir, source_dir, fit_name, delete_originals)
+        in_worker(
+            _run_postprocess, state, processed_dir, source_dir, fit_name, delete_originals, **at
+        )
     )
     while not task.done():
         await tracker.update(done=state.done, total=state.total)
         if cancel_event.is_set():
+            abandon(task)
             return False
         await asyncio.sleep(0.2)
     await task
     await tracker.update(done=max(state.done, 0), total=max(state.total, 0), force=True)
+    problem = _psd_problem(state, processed_dir, source_dir)
+    if problem is not None:
+        problem.at = at
+        tracker.warn(problem)
     return True
+
+
+def _psd_problem(state: PostState, processed_dir: str, source_dir: str) -> RunError | None:
+    """What the pass has to confess to, when the PSDs are not all there."""
+    if state.skipped:
+        return RunError(
+            Code.PSD_SKIPPED,
+            f"{len(state.skipped)} of {state.total} PSD files could not be composed",
+            path=processed_dir,
+            count=len(state.skipped),
+            total=state.total,
+            names=state.skipped[:MAX_NAMES],
+        )
+    if state.total == 0:
+        return RunError(
+            Code.PSD_NONE,
+            f"no PSD was composed: nothing in {source_dir} pairs with {processed_dir}",
+            path=processed_dir,
+            source=source_dir,
+        )
+    return None

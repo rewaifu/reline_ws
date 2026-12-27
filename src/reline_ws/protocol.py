@@ -47,8 +47,12 @@ class FrameError(ValueError):
 
 def pack(message: dict[str, Any]) -> bytes:
     """Serialize one envelope. `use_bin_type` keeps str as msgpack str (not
-    the pre-1.0 raw type), matching `unpack`'s `raw=False`."""
-    return msgpack.packb(message, use_bin_type=True)
+    the pre-1.0 raw type), matching `unpack`'s `raw=False`.
+
+    File names come from the disk, and on Linux one that is not UTF-8 (an archive
+    packed on a Japanese Windows) reaches Python with surrogates in it. A `?` in
+    a name is better than a frame that cannot be sent at all."""
+    return msgpack.packb(message, use_bin_type=True, unicode_errors="replace")
 
 
 def unpack(frame: bytes) -> dict[str, Any]:
@@ -70,8 +74,15 @@ def event(method: str, request_id: int, payload: dict[str, Any] | None = None) -
     return message
 
 
-def error_payload(message: str, *, fatal: bool = False) -> dict[str, Any]:
-    return {"message": message, "fatal": fatal}
+def error_payload(
+    message: str, *, fatal: bool = False, failure: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """A refused request. `message` is for people and for clients that know no
+    codes; `failure` is the machine-readable side (`errors.RunError.payload`)."""
+    payload: dict[str, Any] = {"message": message, "fatal": fatal}
+    if failure is not None:
+        payload["failure"] = failure
+    return payload
 
 
 def done_payload(
@@ -80,10 +91,18 @@ def done_payload(
     cancelled: bool = False,
     output: str | None = None,
     error: str | None = None,
+    failure: dict[str, Any] | None = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """The end of a run. `warnings` belong to a run that finished: what it had to
+    skip on the way, in the same `{code, params, at}` shape as a `failure`."""
     payload: dict[str, Any] = {"ok": ok, "cancelled": cancelled, "error": error}
     if output is not None:
         payload["output"] = output
+    if failure is not None:
+        payload["failure"] = failure
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 

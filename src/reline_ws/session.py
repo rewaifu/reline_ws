@@ -17,6 +17,8 @@ import asyncio
 import logging
 import os
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+from .errors import Code, RunError, explain
 from .gate import BusyGate
 from .handlers import configs, fs, model_db, run
 from .modeldb import ModelCatalog
@@ -161,6 +163,11 @@ class Connection:
     async def reply(self, request_id: int, method: str, d: dict[str, Any] | None = None) -> None:
         await self.send(event(method, request_id, d))
 
+    async def refuse(self, request_id: int, error: RunError, **extra: Any) -> None:
+        """Answer a request with an `error` frame."""
+        payload = error_payload(error.line(), failure=error.payload())
+        await self.reply(request_id, E_ERROR, {**payload, **extra})
+
     # -- run state -------------------------------------------------------
 
     def resolve_root(self, raw: Any) -> str | None:
@@ -211,8 +218,19 @@ class Connection:
         if method == M_ECHO:
             await self.reply(request_id, E_ECHO, d)
             return
-        handler = ROUTES.get(str(method))
-        if handler is None:
-            await self.reply(request_id, E_ERROR, error_payload(f"unknown method {method!r}"))
-            return
-        await handler(self, request_id, d)
+        # A handler refuses by raising, and the answer goes out under the id of the
+        # request it belongs to: under any other the client waits for its timeout.
+        try:
+            handler = ROUTES.get(str(method))
+            if handler is None:
+                raise RunError(
+                    Code.UNKNOWN_METHOD, f"unknown method {method!r}", method=str(method)
+                )
+            await handler(self, request_id, d)
+        except Exception as exc:
+            error = explain(exc)
+            if error.code is Code.INTERNAL:
+                logger.error("handler failed for %r: %s", method, error, exc_info=exc)
+            else:
+                logger.info("%s refused [%s]: %s", method, error.code.value, error.line())
+            await self.refuse(request_id, error)

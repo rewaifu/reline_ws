@@ -19,6 +19,7 @@ MODULES = [
     "test_errors",
     "test_modeldb",
     "test_presets",
+    "test_refused",
     "test_e2e_ws",
 ]
 

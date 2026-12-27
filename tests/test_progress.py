@@ -133,6 +133,9 @@ async def scenario(checks: Checks) -> None:
     checks.eq("download percent comes from the bytes", frame["percent"], 30)
     checks.eq("download speed is bytes per second", frame["rate"], 2048.0)
     checks.eq("no item counters while downloading", "done" in frame, False)
+    checks.eq("download has an eta", frame["eta"], 4.7)
+    await downloader.open_stage(Stage.READ, Window(0.0, 0.0))
+    checks.eq("a stage without a share of the bar does not inherit it", (recorder2.last["percent"], "eta" in recorder2.last), (30, False))
 
 
 def run_tracker_checks(checks: Checks) -> None:

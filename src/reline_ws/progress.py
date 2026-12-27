@@ -283,7 +283,10 @@ class ProgressTracker:
 
     def _percent_rate(self, now: float) -> float | None:
         """Percent per second, blended: the local slope reacts to a slow node,
-        the global average keeps the estimate sane right after a stage opens."""
+        the global average keeps the estimate sane right after a stage opens.
+        A stage without a share of the bar has neither: it does not move it."""
+        if self._window.span <= 0:
+            return None
         elapsed = now - self._started
         local_elapsed = now - self._stage_started
         local = None

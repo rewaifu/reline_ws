@@ -3,7 +3,9 @@
 Layout of a run (see WS_API.md): the config is split into `preprocess` and
 `nodes`; preprocessors run first (they may rewrite node options, e.g. install a
 model and repoint the upscale node at the file), then the pipeline streams
-images through the node chain between a reader and the next writer.
+images through the node chain between a reader and the next writer. `cleandir`
+alone waits for `check_input` and `PipelineWs.build`: a run that they refuse must
+not cost the previous result.
 
 Performance notes (why it looks like this):
 
@@ -26,7 +28,9 @@ import logging
 import os
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 from reline.nodes import (
@@ -35,7 +39,9 @@ from reline.nodes import (
     FileWriterNode,
     FolderReaderNode,
     FolderWriterNode,
+    FolderWriterOptions,
 )
+from reline.nodes.folder_reader.node import ImageIterator
 from reline.pipeline import Pipeline
 from reline.static import Node
 from resselt.registry import ArchitectureNotFound
@@ -108,7 +114,8 @@ def holds(folder: str, path: str) -> bool:
 
     Compared by inode on the way up, so a symlink or another letter case does not
     hide the match; by name where there is nothing on disk yet — `unarchive` may
-    create that folder a moment before `cleandir` empties it."""
+    create that folder a moment before `cleandir` empties it. Both miss a link that
+    leads inside from elsewhere, so the real paths are compared as well."""
     folder = os.path.abspath(folder)
     current = os.path.abspath(path)
     while True:
@@ -119,7 +126,8 @@ def holds(folder: str, path: str) -> bool:
             pass
         parent = os.path.dirname(current)
         if parent == current:
-            return False
+            real = os.path.realpath(folder), os.path.realpath(path)
+            return real != (folder, os.path.abspath(path)) and holds(*real)
         current = parent
 
 
@@ -180,34 +188,94 @@ def check_steps(steps: list[PlanStep]) -> None:
         error = RunError(Code.NO_WRITER, "pipeline has no writer: nothing would be written")
         error.at = unsaved.at
         raise error
+
+
+def check_readers(nodes: list[dict], unpacked: list[str]) -> list[PlanStep]:
+    """Refuse a reader whose folder is not there, unless an earlier writer makes it: that
+    is how the second pass of a two-pass pipeline gets its images. Before `unarchive` has
+    run, what is inside the folders it fills (`unpacked`) is left for the second call.
+    Returns the readers and the writers.
+    """
+    steps = [
+        build_step(item, position)
+        for position, item in enumerate(nodes)
+        if item.get("type") in (*READER_TYPES, *WRITER_TYPES)
+    ]
+    made: list[str] = []
     for step in steps:
-        if step.is_reader and step.path is not None:
+        if step.path is None:
+            continue
+        if step.is_writer:
+            made.append(step.path)
+        elif not any(holds(folder, step.path) for folder in unpacked):
             with located(path=step.path, **step.at):
-                check_source(step.path, folder=isinstance(step.node, FolderReaderNode))
+                check_source(step.path, made, folder=isinstance(step.node, FolderReaderNode))
+    return steps
 
 
-def check_source(path: str, *, folder: bool) -> None:
+def check_input(nodes: list[dict], cleaned: list[str], cancel_event: asyncio.Event) -> None:
+    """Refuse a run that has nothing to read, before anything is deleted or created for it.
+
+    The folders have to be there, and one image has to open. Names prove nothing, a
+    folder of half-downloaded pages looks fine; what lies in the `cleaned` folders does
+    not count, `cleandir` is about to delete it. That may take a while, so a stop ends
+    the search.
+    """
+    steps = check_readers(nodes, [])
+
+    @cache
+    def doomed(path: str) -> bool:
+        return any(holds(folder, path) for folder in cleaned)
+
+    empty: list[RunError] = []
+    for step in steps:
+        if not step.is_reader:
+            continue
+        with located(fallback=Code.IMAGES_UNREADABLE, path=step.path, **step.at):
+            to_come = doomed(step.path) or not os.path.exists(step.path)
+            images = [] if to_come else step.node.single_process(None)
+            if isinstance(images, ImageIterator):
+                paths = [path for path in images.image_paths if not doomed(os.path.dirname(path))]
+                paths.sort(key=lambda path: not path.lower().endswith(IMAGE_EXTENSIONS))
+                images = ImageIterator(paths, images.dir_path, images.mode)
+            feed = iter(images)
+            for _ in range(len(images)):
+                if cancel_event.is_set() or next(feed, None) is not None:
+                    return
+        empty.append(nothing_read(step, unreadable_files(images)))
+    if empty and not cancel_event.is_set():
+        raise empty[0]
+
+
+def check_source(path: str, made: list[str], *, folder: bool) -> None:
     """Open what is about to be read. Upstream logs a folder it cannot list and
     goes on with zero images, so the run would finish green over nothing.
 
-    Runs after the preprocessors: `unarchive` creates the folder it unpacks into,
-    and that folder is a normal reader path.
+    The writers make their folders only when every check is through, so one that comes
+    along with one of `made` may still be missing.
     """
-    if folder:
-        os.scandir(path).close()
-    else:
-        open(path, "rb").close()
+    try:
+        if folder:
+            os.scandir(path).close()
+        else:
+            open(path, "rb").close()
+    except FileNotFoundError:
+        if not any(holds(path, other) for other in made):
+            raise
 
 
-def check_postprocess(postprocess: list[dict]) -> None:
+def check_postprocess(postprocess: list[dict], steps: list[PlanStep]) -> None:
     """Fail fast on a PSD background folder that is not there — same rule as
     the reader folder: finishing green over zero PSDs reads as a dead tool."""
+    written = [step.path for step in steps if step.is_writer and step.path]
     for position, item in enumerate(postprocess):
         options = item.get("options")
         source = options.get("source_path") if isinstance(options, dict) else None
         if isinstance(source, str) and source:
+            # a source around its own output would come along with it, but empty
+            made = [path for path in written if path != options.get("path") or path == source]
             with located(path=source, **place_of("postprocess", item, position)):
-                check_source(source, folder=True)
+                check_source(source, made, folder=True)
 
 
 def check_device(nodes: list[dict]) -> None:
@@ -247,11 +315,42 @@ def check_tile(options: dict[str, Any]) -> None:
         raise RunError(Code.BAD_OPTIONS, reason, reason=reason)
 
 
+class FolderWriter(FolderWriterNode):
+    """Upstream makes the folder right in the constructor, so a refused run left it
+    behind: `MyDrive/raws/output` in a Colab where the Drive has yet to be mounted, or
+    `raws` itself, which then passed for a folder without images. Here the folder is up
+    to `make_folders`."""
+
+    def __init__(self, options: FolderWriterOptions) -> None:
+        super(FolderWriterNode, self).__init__(options)
+
+
+def make_folders(steps: list[PlanStep]) -> None:
+    """Make the folders of the writers: all of them, or none when one cannot be made."""
+    missing: list[str] = []
+    try:
+        for step in steps:
+            if isinstance(step.node, FolderWriter):
+                with located(fallback=Code.BAD_OPTIONS, path=step.path, **step.at):
+                    folder = os.path.abspath(step.node.options.path)
+                    while not os.path.lexists(folder) and folder != os.path.dirname(folder):
+                        missing.append(folder)
+                        folder = os.path.dirname(folder)
+                    os.makedirs(step.node.options.path, exist_ok=True)
+    except RunError:
+        for folder in sorted(missing, key=len, reverse=True):
+            with suppress(OSError):
+                os.rmdir(folder)
+        raise
+
+
 def build_node(item: dict) -> Node:
     """`Pipeline.from_json` for one item, with the model problems put in words: a
     broken file comes out of torch as `invalid load key, '<'`, an unknown
     architecture with no text at all."""
     try:
+        if item["type"] == "folder_writer":
+            return FolderWriter(FolderWriterOptions(**item["options"]))
         return Pipeline.from_json([item]).nodes[0]
     except Exception as exc:
         # a file that cannot be opened and a lack of memory name themselves
@@ -473,7 +572,9 @@ class PipelineWs:
         """Construct after the preprocessors ran (they may rewrite options)."""
         steps = [build_step(item, position) for position, item in enumerate(nodes)]
         check_steps(steps)
-        check_postprocess(postprocess or [])
+        check_postprocess(postprocess or [], steps)
+        # last: a run that is refused creates nothing
+        make_folders(steps)
         return cls(steps, postprocess or [])
 
     async def run(

@@ -262,7 +262,7 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     done = await run({"nodes": [reader(broken), writer(target)]})
     checks.eq("some broken pictures: the run finishes", (done["ok"], done["error"]), (True, None))
     checks.eq("…and tells which pages are missing", [(item["code"], item["params"]["count"], item["params"]["names"]) for item in done["warnings"]], [("images_skipped", 2, ["p1.png", "p2.jpg"])])
-    done = await run({"nodes": [reader(source), writer(target)]})
+    done = await run({"nodes": [reader(source), writer(os.path.join(tmp, "clean"))]})
     checks.eq("a clean run has nothing to add", "warnings" in done, False)
 
     # the one thing that cannot be had for real here: Google Drive falling off mid-run
@@ -283,23 +283,24 @@ async def check_runs(checks: Checks, tmp: str) -> None:
 
 async def check_psd(checks: Checks, tmp: str) -> None:
     source, target = os.path.join(tmp, "psd_in"), os.path.join(tmp, "psd_out")
+    fresh = os.path.join(tmp, "psd_fresh")
     backgrounds = os.path.join(tmp, "psd_raw")
     make_image(os.path.join(source, "a.png"))
     os.makedirs(backgrounds)
 
-    def config(path: str) -> dict[str, Any]:
+    def config(path: str, target: str = target) -> dict[str, Any]:
         options = {"path": target, "source_path": path, "fit": "original", "delete_originals": False}
         return {"nodes": [reader(source), writer(target)], "postprocess": [{"type": "psd_postprocess", "options": options}]}
 
     done = await run(config(backgrounds))
     checks.eq("no backgrounds to pair with: the images are there, the PSDs are not", (done["ok"], [item["code"] for item in done["warnings"]]), (True, ["psd_none"]))
     make_image(os.path.join(backgrounds, "a.png"))
-    done = await run(config(backgrounds))
-    checks.eq("a PSD that worked out needs no words", (done["ok"], "warnings" in done, os.listdir(os.path.join(target, "psd"))), (True, False, ["a.psd"]))
-    sealed = os.path.join(target, "psd")
+    done = await run(config(backgrounds, fresh))
+    checks.eq("a PSD that worked out needs no words", (done["ok"], "warnings" in done, os.listdir(os.path.join(fresh, "psd"))), (True, False, ["a.psd"]))
+    sealed = os.path.join(tmp, "psd_sealed", "psd")
+    os.makedirs(sealed)
     if no_access(sealed):
-        os.chmod(os.path.join(sealed, "a.psd"), 0o444)
-        done = await run(config(backgrounds))
+        done = await run(config(backgrounds, os.path.dirname(sealed)))
         checks.eq("a PSD folder that cannot be written fails the run", (code_of({"d": done}), done["failure"]["at"]["section"]), ("no_permission", "postprocess"))
     os.chmod(sealed, 0o755)
 

@@ -99,7 +99,8 @@ def _run_unarchive(state: StepState, folder: str, outputs: Collection[str] = ())
             state.done += 1
 
     with _UNPACKING:
-        check_source(folder, [*outputs], folder=True)
+        to_come = any(holds(folder, output) or holds(output, folder) for output in outputs)
+        check_source(folder, folder=True, to_come=to_come)
         state.total = len(find_archives(folder, outputs))
         dearchive(folder, on_archive, outputs, state.warnings.append)
         # nested archives can push the total up while we unpack
@@ -193,11 +194,11 @@ async def _run_step(
     for an error that does not say."""
     state = StepState()
 
-    def warn() -> None:
+    async def warn() -> None:
         while state.warnings:
             problem = state.warnings.pop(0)
             problem.at = at
-            tracker.warn(problem)
+            await tracker.warn(problem)
 
     await tracker.open_stage(stage, window, label=label)
     task = asyncio.create_task(in_worker(worker, state, path=path, **at))
@@ -209,14 +210,14 @@ async def _run_step(
             bytes_done=state.bytes_done,
             bytes_total=state.bytes_total,
         )
-        warn()
+        await warn()
         if cancel_event.is_set():
             logger.info("preprocess cancelled while %s was running", label)
             state.stopped = True
             abandon(task)
             return False
         await asyncio.sleep(POLL_S)
-    warn()
+    await warn()
     await task
     # closing frame of the step: forced, because a step faster than the
     # throttle interval would otherwise never report what it did
@@ -241,6 +242,7 @@ async def run_preprocessors(
     models_dir: str = MODELS_DIR,
     keep: list[str | None] | None = None,
     kinds: tuple[str, ...] = PREPROCESSORS,
+    outputs: Collection[str] = (),
 ) -> bool:
     """Run the preprocess section, or only the `kinds` whose turn it is: it is checked
     whole every time. Returns False when cancelled.
@@ -248,7 +250,8 @@ async def run_preprocessors(
     `nodes` is mutated in place (upscale model paths are repointed at the
     installed files), so the pipeline must be built after this returns. `keep`
     is what must survive, the images the run reads first of all: `cleandir`
-    refuses a folder that holds any of it.
+    refuses a folder that holds any of it. `outputs` is where the config writes:
+    `unarchive` leaves the archives there alone.
     """
     held = [path for path in (root, models_dir, *(keep or ())) if path]
     await in_worker(check_preprocess, preprocess, root, held)
@@ -267,7 +270,6 @@ async def run_preprocessors(
         elif item.get("type") == "cleandir":
             worker = lambda state, _t=target: _run_cleandir(state, _t)
         else:
-            outputs = [*paths_of("cleandir", preprocess, root), *paths_of("folder_writer", nodes, root)]
             worker = lambda state, _t=target: _run_unarchive(state, _t, outputs)
         if not await _run_step(tracker, cancel_event, window, stage, label, worker, target, at):
             return False

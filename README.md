@@ -64,8 +64,9 @@ INFO:     run 5f0a2c51d7be started: folder_reader > upscale > folder_writer | cl
 ERROR:    run 5f0a2c51d7be failed after 3.1s [no_permission]: no permission: /data/out (nodes[2] folder_writer, image ch01/003, 2/40 done)
 ```
 
-A run that finished but had to skip something — pages nobody could read, files `cleandir` could not
-remove, PSDs that did not work out — says so in `done.warnings`, in the same shape.
+What does not stop the run — pages nobody could read, files `cleandir` could not remove, PSDs that
+did not work out — is sent as it happens, a `warning` frame in the same shape. `done.warnings` has
+them all once more.
 
 Two rules for whoever changes this code:
 
@@ -81,6 +82,11 @@ downloaded), an empty path (joined onto `--root` it would *be* the root), a prep
 does not know, a reader folder that is not there (unless an archive or an earlier writer makes it),
 and `cleandir` on a folder that holds the root, the models, the saved presets or the images the run
 is about to read (links are followed).
+
+An output folder that has files in it and is not emptied by `cleandir` is left alone: the result goes
+to the first free of `output_1`, `output_2`…, and the user gets a warning. Only the root itself is
+written into as it is. Reading and unpacking a folder skip whatever the same config writes inside it,
+the numbered folders included.
 
 Everything else that can refuse a run — not one image that opens, no backgrounds for the PSDs, an
 unknown option, a broken model, an output folder that cannot be made — comes after the downloads and

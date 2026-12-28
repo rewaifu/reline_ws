@@ -26,8 +26,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
@@ -38,6 +39,7 @@ from reline.nodes import (
     FileReaderNode,
     FileWriterNode,
     FolderReaderNode,
+    FolderReaderOptions,
     FolderWriterNode,
     FolderWriterOptions,
 )
@@ -58,6 +60,9 @@ READER_NODES = (FileReaderNode, FolderReaderNode)
 WRITER_NODES = (FileWriterNode, FolderWriterNode)
 READER_TYPES = ("file_reader", "folder_reader")
 WRITER_TYPES = ("file_writer", "folder_writer")
+
+#: ends the name of the folder an archive is being unpacked into
+STAGING = ".reline.part"
 
 #: pictures by name, readable here or not (`pepeline` knows no HEIC, AVIF, TGA…)
 PICTURE_EXTENSIONS = frozenset(
@@ -131,6 +136,181 @@ def holds(folder: str, path: str) -> bool:
         current = parent
 
 
+def same_path(one: str, other: str) -> bool:
+    try:
+        return one == other or os.path.samefile(one, other)
+    except OSError:
+        return False
+
+
+def is_result(folder: str, outputs: Collection[str]) -> bool:
+    """Is it one of `outputs` or a numbered one next to it: `output_2` for `output`?"""
+    parent, name = os.path.split(os.path.abspath(folder))
+    for output in outputs:
+        beside, base = os.path.split(os.path.abspath(output))
+        if same_path(folder, output):
+            return True
+        if re.fullmatch(rf"{re.escape(base)}(_[1-9]\d*)?", name) and same_path(parent, beside):
+            return True
+    return False
+
+
+def has_files(folder: str) -> bool:
+    """Empty folders do not count, a run that failed before its first page leaves them;
+    nor does what the system hides there. A folder that cannot be listed ends the run,
+    its files would be written over."""
+
+    def fail(error: OSError) -> None:
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise error
+
+    for _, folders, names in os.walk(folder, onerror=fail):
+        if any(not name.startswith(".") for name in names):
+            return True
+        folders[:] = [name for name in folders if not name.startswith(".")]
+    return False
+
+
+def free_folder(folder: str, named: Collection[str]) -> str:
+    """The first of `output_1`, `output_2`… that has no files and is not among `named`, the
+    folders of the config."""
+    number = 1
+    while (
+        os.path.isfile(beside := f"{folder}_{number}")
+        or has_files(beside)
+        or any(holds(beside, path) for path in named)
+    ):
+        number += 1
+    return beside
+
+
+def follow(path: str, placed: dict[str, str]) -> str:
+    """Where `path` is when the folders of `placed` are somewhere else: the closest one
+    around it decides."""
+    for folder in sorted(placed, key=len, reverse=True):
+        if holds(folder, path):
+            if placed[folder] == folder:
+                return path
+            inner = os.path.relpath(os.path.realpath(path), os.path.realpath(folder))
+            return os.path.normpath(os.path.join(placed[folder], inner))
+    return path
+
+
+#: a reader and the writer its images go to
+Chain = tuple[dict, dict]
+
+
+def makes(chains: list[Chain], path: str, unpacked: Collection[str] = ()) -> bool:
+    """Will one of `chains` put anything into `path`? The output repeats the subfolders that
+    were read: `stage/ch` comes from `raws/ch`, which may be in an archive yet when `raws`
+    is about to be `unpacked`."""
+    for number, (reader, writer) in enumerate(chains):
+        source, output = reader["options"], writer["options"]["path"]
+        if holds(path, output):
+            return True
+        if source.get("recursive") and holds(output, path):
+            inner = os.path.relpath(os.path.realpath(path), os.path.realpath(output))
+            origin = os.path.join(source["path"], inner)
+            packed = any(holds(folder, origin) for folder in unpacked)
+            if packed or os.path.isdir(origin) or makes(chains[:number], origin, unpacked):
+                return True
+    return False
+
+
+def chains_of(nodes: list[dict]) -> list[Chain]:
+    chains: list[Chain] = []
+    reader: dict | None = None
+    for item in nodes:
+        options = item.get("options")
+        if not isinstance(options, dict) or not isinstance(options.get("path"), str):
+            continue
+        if item.get("type") in READER_TYPES:
+            reader = item
+        elif item.get("type") in WRITER_TYPES and reader is not None:
+            chains.append((reader, item))
+            reader = None
+    return chains
+
+
+def place_outputs(
+    nodes: list[dict], postprocess: list[dict], cleaned: list[str], root: str | None
+) -> list[RunError]:
+    """Keep the results of earlier runs: an output folder that has files and is not about to
+    be emptied stays as it is, and the result goes to `output_1`. The root itself does not
+    move: next to it is outside of the storage. Returns what to tell the user about it."""
+    chains = chains_of(nodes)
+    writers = {
+        os.path.abspath(writer["options"]["path"]): writer
+        for _, writer in chains
+        if writer["type"] == "folder_writer"
+    }
+    named = [node["options"]["path"] for chain in chains for node in chain]
+    named += sources_of([], postprocess)
+    placed: dict[str, str] = {}
+    problems: list[RunError] = []
+    # an outer folder first: what is inside goes along with it
+    for folder in sorted(writers, key=len):
+        emptied = any(holds(target, folder) for target in cleaned)
+        in_place = emptied or (root is not None and holds(folder, root))
+        placed[folder] = folder if in_place else follow(folder, placed)
+        if in_place or placed[folder] != folder or not has_files(folder):
+            continue
+        placed[folder] = free_folder(folder, named)
+        problem = RunError(
+            Code.OUTPUT_EXISTS,
+            f"{folder} has files already, the result goes to {placed[folder]}",
+            path=folder,
+            result=placed[folder],
+        )
+        problem.at = place_of("nodes", writers[folder], 0)
+        logger.info("%s", problem)
+        problems.append(problem)
+    redirect(chains, postprocess, placed)
+    return problems
+
+
+def redirect(chains: list[Chain], postprocess: list[dict], placed: dict[str, str]) -> None:
+    """Send the writers to the folders they were given, and whoever reads the result too.
+    What no chain above writes is the user's own and is read where it is.
+
+    The readers learn where the config writes, to walk past it: with `raws/output` inside
+    `raws` every run would read the previous one as well. What a chain above has just
+    brought there from another folder is to be read, that is how a second pass gets its
+    images.
+    """
+
+    def source_of(path: str, above: list[Chain]) -> str:
+        moved = follow(path, placed)
+        return moved if makes(above, moved) else path
+
+    for number, (reader, writer) in enumerate(chains):
+        source = source_of(reader["options"]["path"], chains[:number])
+        reader["options"] = {**reader["options"], "path": source}
+        reader["results"] = {*placed, *placed.values()}
+        reader["brought"] = [
+            output["options"]["path"]
+            for origin, output in chains[:number]
+            if not holds(source, origin["options"]["path"])
+        ]
+        target = follow(writer["options"]["path"], placed)
+        writer["options"] = {**writer["options"], "path": target}
+
+    for item in postprocess:
+        options = item.get("options")
+        if not isinstance(options, dict) or not isinstance(options.get("path"), str):
+            continue
+        output = follow(options["path"], placed)
+        item["options"] = {**options, "path": output}
+        # the PSDs are made right after the chains that write there, before those below
+        done = chains
+        while done and done[-1][1]["options"]["path"] != output:
+            done = done[:-1]
+        read = [origin["options"]["path"] for origin, to in done if to["options"]["path"] == output]
+        source = options.get("source_path")
+        if isinstance(source, str) and not any(same_path(source, path) for path in read):
+            item["options"]["source_path"] = source_of(source, done)
+
+
 def sources_of(nodes: list[dict], postprocess: list[dict]) -> list[str]:
     """What has to be on the disk before the run: images, own models, backgrounds.
 
@@ -196,22 +376,20 @@ def check_readers(nodes: list[dict], unpacked: list[str]) -> list[PlanStep]:
     run, what is inside the folders it fills (`unpacked`) is left for the second call.
     Returns the readers and the writers.
     """
-    steps = [
-        build_step(item, position)
+    positions = [
+        position
         for position, item in enumerate(nodes)
         if item.get("type") in (*READER_TYPES, *WRITER_TYPES)
     ]
-    made: list[str] = []
-    for step in steps:
-        if step.path is None:
+    steps = [build_step(nodes[position], position) for position in positions]
+    for position, step in zip(positions, steps):
+        if step.is_writer or step.path is None:
             continue
-        if step.is_writer:
-            made.append(step.path)
-        elif not any(
-            holds(folder, step.path) and not holds(step.path, folder) for folder in unpacked
-        ):
-            with located(path=step.path, **step.at):
-                check_source(step.path, made, folder=isinstance(step.node, FolderReaderNode))
+        if any(holds(folder, step.path) and not holds(step.path, folder) for folder in unpacked):
+            continue
+        to_come = makes(chains_of(nodes[:position]), step.path, unpacked)
+        with located(path=step.path, **step.at):
+            check_source(step.path, folder=isinstance(step.node, FolderReaderNode), to_come=to_come)
     return steps
 
 
@@ -249,12 +427,12 @@ def check_input(nodes: list[dict], cleaned: list[str], cancel_event: asyncio.Eve
         raise empty[0]
 
 
-def check_source(path: str, made: list[str], *, folder: bool) -> None:
+def check_source(path: str, *, folder: bool, to_come: bool) -> None:
     """Open what is about to be read. Upstream logs a folder it cannot list and
     goes on with zero images, so the run would finish green over nothing.
 
-    The writers make their folders only when every check is through, so one that comes
-    along with one of `made` may still be missing.
+    One that is `to_come` may be missing: the run makes it, but only when every check is
+    through.
     """
     try:
         if folder:
@@ -262,22 +440,26 @@ def check_source(path: str, made: list[str], *, folder: bool) -> None:
         else:
             open(path, "rb").close()
     except FileNotFoundError:
-        if not any(holds(path, other) for other in made):
+        if not to_come:
             raise
 
 
-def check_postprocess(postprocess: list[dict], steps: list[PlanStep]) -> None:
+def check_postprocess(postprocess: list[dict], nodes: list[dict]) -> None:
     """Fail fast on a PSD background folder that is not there — same rule as
     the reader folder: finishing green over zero PSDs reads as a dead tool."""
-    written = [step.path for step in steps if step.is_writer and step.path]
     for position, item in enumerate(postprocess):
         options = item.get("options")
         source = options.get("source_path") if isinstance(options, dict) else None
         if isinstance(source, str) and source:
             # a source around its own output would come along with it, but empty
-            made = [path for path in written if path != options.get("path") or path == source]
+            chains = [
+                (reader, writer)
+                for reader, writer in chains_of(nodes)
+                if (output := writer["options"]["path"]) != options.get("path")
+                or holds(output, source)
+            ]
             with located(path=source, **place_of("postprocess", item, position)):
-                check_source(source, made, folder=True)
+                check_source(source, folder=True, to_come=makes(chains, source))
 
 
 def check_device(nodes: list[dict]) -> None:
@@ -317,6 +499,28 @@ def check_tile(options: dict[str, Any]) -> None:
         raise RunError(Code.BAD_OPTIONS, reason, reason=reason)
 
 
+class FolderReader(FolderReaderNode):
+    """Walks past the folders its own config writes to, see `place_outputs`."""
+
+    def __init__(
+        self,
+        options: FolderReaderOptions,
+        results: Collection[str] = (),
+        brought: Collection[str] = (),
+    ) -> None:
+        super().__init__(options)
+        self.results = results
+        self.brought = brought
+
+    def _scandir(self, dir_path: str) -> list[str]:
+        if dir_path.endswith(STAGING):
+            return []
+        if dir_path != self.dir_path and is_result(dir_path, self.results):
+            if not any(same_path(dir_path, path) for path in self.brought):
+                return []
+        return super()._scandir(dir_path)
+
+
 class FolderWriter(FolderWriterNode):
     """Upstream makes the folder right in the constructor, so a refused run left it
     behind: `MyDrive/raws/output` in a Colab where the Drive has yet to be mounted, or
@@ -351,6 +555,9 @@ def build_node(item: dict) -> Node:
     broken file comes out of torch as `invalid load key, '<'`, an unknown
     architecture with no text at all."""
     try:
+        if item["type"] == "folder_reader":
+            options = FolderReaderOptions(**item["options"])
+            return FolderReader(options, item.get("results", ()), item.get("brought", ()))
         if item["type"] == "folder_writer":
             return FolderWriter(FolderWriterOptions(**item["options"]))
         return Pipeline.from_json([item]).nodes[0]
@@ -574,7 +781,7 @@ class PipelineWs:
         """Construct after the preprocessors ran (they may rewrite options)."""
         steps = [build_step(item, position) for position, item in enumerate(nodes)]
         check_steps(steps)
-        check_postprocess(postprocess or [], steps)
+        check_postprocess(postprocess or [], nodes)
         # last: a run that is refused creates nothing
         make_folders(steps)
         return cls(steps, postprocess or [])
@@ -633,7 +840,7 @@ class PipelineWs:
                 continue
             lost = pictures(unread)
             if lost:
-                tracker.warn(images_skipped(step, lost, total))
+                await tracker.warn(images_skipped(step, lost, total))
 
             if self.steps[end - 1].is_writer:
                 finished = await run_postprocess_for(
@@ -651,7 +858,7 @@ class PipelineWs:
         if not cancel_event.is_set() and empty and len(empty) == readers:
             raise empty[0]
         for problem in empty:
-            tracker.warn(problem)
+            await tracker.warn(problem)
         return True
 
     async def _run_chain_group(

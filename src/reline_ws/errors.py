@@ -91,7 +91,8 @@ class Code(str, Enum):
     PRESETS_OFF = "presets_off"
     MODELS_UNAVAILABLE = "models_unavailable"
 
-    # -- warnings of a finished run (`done.warnings`) --------------------
+    # -- warnings, the run goes on (`warning`, `done.warnings`) ----------
+    OUTPUT_EXISTS = "output_exists"
     ARCHIVES_SAME_NAME = "archives_same_name"
     IMAGES_SKIPPED = "images_skipped"
     CLEAN_INCOMPLETE = "clean_incomplete"

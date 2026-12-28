@@ -34,7 +34,14 @@ from typing import TYPE_CHECKING, Any
 
 from ..environment import environment
 from ..errors import Code, RunError, explain, in_worker
-from ..pipeline import PipelineWs, check_device, check_input, check_readers, sources_of
+from ..pipeline import (
+    PipelineWs,
+    check_device,
+    check_input,
+    check_readers,
+    place_outputs,
+    sources_of,
+)
 from ..preprocess import MODELS_DIR, paths_of, run_preprocessors
 from ..progress import Phase, ProgressTracker, Stage, Window, pipeline_windows, preprocess_windows
 from ..protocol import (
@@ -43,6 +50,7 @@ from ..protocol import (
     E_DONE,
     E_PROGRESS,
     E_STATUS,
+    E_WARNING,
     done_payload,
 )
 from ..runs import BusyError, RunRecord, RunRegistry, is_run_id
@@ -123,11 +131,17 @@ async def _rejoin(
     if result is None:
         conn.owned = record.run_id
         conn.registry.attach(conn, record, request_id)
+    # taken together with `attach`: what comes later goes to the new connection by itself
+    warnings = [*record.warnings]
     logger.info("run %s: start repeated, %s", record.run_id, record.status)
     await conn.reply(request_id, E_ACCEPTED, {"run_id": record.run_id})
     if result is not None:
         await conn.reply(request_id, E_DONE, result)
-    elif record.progress is not None and record.result is None:
+        return
+    for warning in warnings:
+        if record.result is None:
+            await conn.reply(request_id, E_WARNING, {**warning, "run_id": record.run_id})
+    if record.progress is not None and record.result is None:
         await conn.reply(request_id, E_PROGRESS, record.progress)
 
 
@@ -218,7 +232,7 @@ async def _run_job(
         seconds = time.monotonic() - began
         if error is None:
             outcome = done_payload(
-                ok=status == "done", cancelled=status == "cancelled", warnings=tracker.warnings
+                ok=status == "done", cancelled=status == "cancelled", warnings=record.warnings
             )
             logger.info("run %s %s in %.1fs", record.run_id, status, seconds)
         else:
@@ -233,7 +247,7 @@ async def _run_job(
             failure = error.payload()
             failure["env"] = await asyncio.to_thread(environment)
             outcome = done_payload(
-                ok=False, error=error.line(), failure=failure, warnings=tracker.warnings
+                ok=False, error=error.line(), failure=failure, warnings=record.warnings
             )
         outcome["run_id"] = record.run_id
         # Whoever comes while `done` is on its way to the others is not on their
@@ -268,6 +282,7 @@ async def _work(
         key=lambda item: (item.get("type") == "cleandir", *paths_of("unarchive", [item], root)),
     )
     cleaned = paths_of("cleandir", preprocess, root)
+    outputs = [*cleaned, *paths_of("folder_writer", nodes, root)]
 
     async def run_kinds(*kinds: str) -> bool:
         return await run_preprocessors(
@@ -280,6 +295,7 @@ async def _work(
             models_dir,
             [*presets, *await in_worker(sources_of, nodes, postprocess)],
             kinds,
+            outputs,
         )
 
     # Two phases, two bars: the preprocessors fill the bar from 0 %, and
@@ -292,6 +308,8 @@ async def _work(
         await in_worker(check_readers, nodes, unpacked)
         if not await run_kinds("download", "unarchive"):
             return False
+    for problem in await in_worker(place_outputs, nodes, postprocess, cleaned, root):
+        await tracker.warn(problem)
     if cleaned:
         await tracker.open_stage(Stage.READ, Window(0.0, 0.0))
     else:

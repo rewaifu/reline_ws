@@ -19,7 +19,7 @@ import patoolib
 from patoolib.util import PatoolError
 
 from ..errors import MAX_NAMES, Code, RunError, reason_of
-from ..pipeline import holds
+from ..pipeline import STAGING, is_result
 
 ARCHIVE_SUFFIXES = {
     ".zip",
@@ -40,8 +40,6 @@ ARCHIVE_SUFFIXES = {
     ".cb7",
     ".cbt",
 }
-
-STAGING = ".reline.part"
 
 #: `on_step(name, finished)`: the archive that is being unpacked right now, and
 #: whether it is through. Announcing the name at the start is what labels a long
@@ -64,17 +62,17 @@ def strip_archive_suffixes(name: str) -> str:
 
 
 def find_archives(folder: str, outputs: Collection[str] = ()) -> list[str]:
-    """What there is to unpack in `folder`; the packed results of the run are left alone."""
+    """What there is to unpack in `folder`; the packed results of the config are left alone."""
     found: list[str] = []
     for path, folders, names in os.walk(folder):
-        folders[:] = [name for name in folders if not name.endswith(STAGING)]
-        found += [os.path.join(path, name) for name in names if is_archive(name)]
-    results = [output for output in outputs if not holds(output, folder)]
-    return sorted(
-        path
-        for path in found
-        if not any(holds(result, unpacked_folder(path)) for result in results)
-    )
+        folders[:] = [
+            name
+            for name in folders
+            if not name.endswith(STAGING) and not is_result(os.path.join(path, name), outputs)
+        ]
+        archives = [os.path.join(path, name) for name in names if is_archive(name)]
+        found += [path for path in archives if not is_result(unpacked_folder(path), outputs)]
+    return sorted(found)
 
 
 def extract(archive: str, outdir: str) -> None:

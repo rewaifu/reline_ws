@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .gate import BusyGate
-from .protocol import event
+from .protocol import E_WARNING, event
 
 if TYPE_CHECKING:
     from .session import Connection
@@ -55,6 +55,7 @@ class RunRecord:
     task: asyncio.Task[None] | None = None
     status: str = "running"  # running | done | failed | cancelled
     progress: dict[str, Any] | None = None
+    warnings: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
     finished_at: float | None = None
     #: key `id(conn)` -> the connection watching this run
@@ -156,6 +157,8 @@ class RunRegistry:
             data["progress"] = record.progress
         if record.result is not None:
             data["result"] = record.result
+        elif record.warnings:
+            data["warnings"] = [*record.warnings]
         return data
 
     def note_progress(self, record: RunRecord, payload: dict[str, Any]) -> None:
@@ -170,6 +173,8 @@ class RunRegistry:
         unaffected. Cancelling the job because one of several watchers went
         away would make `attach` useless the moment the first tab sleeps.
         """
+        if method == E_WARNING and payload is not None:
+            record.warnings.append(payload)
         frame_payload = dict(payload or {})
         frame_payload["run_id"] = record.run_id
         if method == "progress":

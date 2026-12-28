@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from _harness import Checks, finish
@@ -53,6 +54,22 @@ class DeadSocket(FakeSocket):
     async def send_bytes(self, payload: bytes) -> None:
         self.writes += 1
         raise self.error()
+
+
+class BusySocket(FakeSocket):
+    """The run does something at the very moment a frame is on its way."""
+
+    def __init__(self, method: str, happens: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        super().__init__()
+        self.method = method
+        self.happens = happens
+        self.task: asyncio.Task[None] | None = None
+
+    async def send_bytes(self, payload: bytes) -> None:
+        await super().send_bytes(payload)
+        if self.last["m"] == self.method and self.task is None:
+            self.task = asyncio.create_task(self.happens())
+            await asyncio.sleep(0)
 
 
 class StuckSocket(FakeSocket):
@@ -367,11 +384,39 @@ async def repeated_start(checks: Checks, tmp: str) -> None:
     record = first.registry.current()
     assert record is not None and record.task is not None
     first.registry.note_progress(record, {"percent": 40})
+    await first.registry.publish(record, "warning", {"code": "clean_incomplete"})
     again, socket = redial()
     await again.dispatch({"m": "start", "id": 2, "d": {"pipeline": wipe, "run_id": "mine-1"}})
-    checks.eq("a repeated start joins the run that is going", [frame["m"] for frame in socket.frames], ["accepted", "progress"])
-    checks.eq("…under its number, with the numbers it is at", [frame["d"] for frame in socket.frames], [{"run_id": "mine-1"}, {"percent": 40, "run_id": "mine-1"}])
+    checks.eq("a repeated start joins the run that is going", [frame["m"] for frame in socket.frames], ["accepted", "warning", "progress"])
+    checks.eq("…under its number, with the warnings and the numbers it is at", [frame["d"] for frame in socket.frames], [{"run_id": "mine-1"}, {"code": "clean_incomplete", "run_id": "mine-1"}, {"percent": 40, "run_id": "mine-1"}])
+    watcher, watching = redial()
+    await watcher.dispatch({"m": "attach", "id": 3, "d": {"run_id": "mine-1"}})
+    checks.eq("…and so does an attach", watching.last["d"], {"run_id": "mine-1", "status": "running", "progress": {"percent": 40, "run_id": "mine-1"}, "warnings": [{"code": "clean_incomplete"}]})
     checks.eq("…and starts nothing", first.registry.current() is record, True)
+
+    async def told_when(happens: Callable[[], Coroutine[Any, Any, None]]) -> list[str]:
+        conn = Connection(BusySocket("accepted", happens), first.gate, registry=first.registry)
+        await conn.dispatch({"m": "start", "id": 4, "d": {"pipeline": wipe, "run_id": "mine-1"}})
+        first.registry.detach(conn, "mine-1")
+        return [frame["d"]["code"] for frame in conn.ws.of("warning")]
+
+    async def warns() -> None:
+        await first.registry.publish(record, "warning", {"code": "images_skipped"})
+
+    async def ends() -> None:
+        record.result = done_payload(ok=True)
+
+    checks.eq("a warning that comes meanwhile is told once", await told_when(warns), ["images_skipped", "clean_incomplete"])
+    checks.eq("…and none after the end", await told_when(ends), [])
+    record.result = None
+    late, seen = redial()
+
+    async def joins() -> None:
+        await late.dispatch({"m": "attach", "id": 5, "d": {"run_id": "mine-1"}})
+
+    first.registry.attach(Connection(BusySocket("warning", joins), first.gate, registry=first.registry), record, 6)
+    await first.registry.publish(record, "warning", {"code": "psd_none"})
+    checks.eq("whoever joins while a warning is told hears of it", seen.last["d"]["warnings"][-1], {"code": "psd_none"})
     await again.dispatch({"m": "start", "id": 3, "d": {"pipeline": wipe, "run_id": "mine-2"}})
     checks.eq("…while another number on that socket is another run", code_of(socket.last), "already_running")
 
@@ -383,6 +428,7 @@ async def repeated_start(checks: Checks, tmp: str) -> None:
 
     await record.task
     checks.eq("the one who came back gets the end", [(frame["id"], frame["d"]["ok"]) for frame in socket.of("done")], [(2, True)])
+    checks.eq("…with every warning of the run", [item["code"] for item in socket.last["d"]["warnings"]], ["clean_incomplete", "images_skipped", "psd_none"])
 
     # -- the run is over ---------------------------------------------------
     async def repeat(name: str, run_id: str, config: dict[str, Any], ok: bool) -> None:

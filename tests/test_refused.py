@@ -178,13 +178,15 @@ async def check_archives(checks: Checks, tmp: str) -> None:
     pack(os.path.join(root, "raws", "output", "old.zip"), "old.png")
     pack(os.path.join(root, "raws", "ch1.zip"), "a.png")
     want = ["raws", "raws/ch1", "raws/ch1/a.png", "raws/output", "raws/output/a.png"]
+    beside = ["raws/output_1", "raws/output_1/a.png"]
     for name, cleaned, more in (
         ("an output inside the folder of archives is emptied and filled", "raws/output", []),
         ("…and again: the archive is gone, the result packed by the user stays", "raws/output", ["raws/output.zip"]),
-        ("…also when it is not emptied, and so does the archive of a folder that is", "raws/ch2", ["raws/ch2.zip", "raws/output.zip"]),
+        ("…also when it is not emptied, and so does the archive of a folder that is", "raws/ch2", ["raws/ch2.zip", "raws/output.zip", *beside]),
     ):
         for path in more:
-            pack(os.path.join(root, path), "a.png")
+            if path.endswith(".zip"):
+                pack(os.path.join(root, path), "a.png")
         config = {"nodes": [reader("raws/ch1"), writer("raws/output")], "preprocess": [*clean(cleaned), unarchive("raws")]}
         done = await run(config, root=root)
         checks.eq(name, (code_of({"d": done}), tree(root)), (None, sorted(want + more)))
@@ -194,9 +196,14 @@ async def check_archives(checks: Checks, tmp: str) -> None:
     done = await run({"nodes": [reader("raws/ch3"), writer("third")], "preprocess": [unarchive("raws/ch3"), unarchive("raws")]}, root=root)
     checks.eq("a folder is unpacked before those that come out of it", (code_of({"d": done}), tree(os.path.join(root, "third"))), (None, ["a.png"]))
 
-    config = {"nodes": [reader("raws/ch1"), writer("first"), reader("first"), writer("second")], "preprocess": [unarchive("first")]}
-    done = await run(config, root=root)
-    checks.eq("there is nothing to unpack in a folder that the run itself makes", (code_of({"d": done}), tree(os.path.join(root, "second"))), (None, ["a.png"]))
+    for number, (source, first, second, unpacked) in enumerate((
+        ("raws/ch1", "first", "first", "first"),
+        ("raws/ch1", "work/pages", "work/pages", "work"),
+        ("raws", "stage", "stage/ch1", "stage/ch1"),
+    )):
+        nodes = [everything(source), writer(first), reader(second), writer(f"last{number}")]
+        done = await run({"nodes": nodes, "preprocess": [unarchive(unpacked)]}, root=root)
+        checks.eq(f"there is nothing to unpack in {unpacked} that the run itself makes", (code_of({"d": done}), tree(os.path.join(root, f"last{number}"))), (None, ["a.png"]))
 
 
 async def check_links(checks: Checks, tmp: str) -> None:

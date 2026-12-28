@@ -29,6 +29,7 @@ M_MODELS = "models"
 # server -> client
 E_ACCEPTED = "accepted"
 E_PROGRESS = "progress"
+E_WARNING = "warning"
 E_DONE = "done"
 E_ERROR = "error"
 E_OK = "ok"
@@ -94,8 +95,8 @@ def done_payload(
     failure: dict[str, Any] | None = None,
     warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """The end of a run. `warnings` belong to a run that finished: what it had to
-    skip on the way, in the same `{code, params, at}` shape as a `failure`."""
+    """The end of a run. `warnings` are all it has sent on the way as `warning`, in the
+    same `{code, params, at}` shape as a `failure`."""
     payload: dict[str, Any] = {"ok": ok, "cancelled": cancelled, "error": error}
     if output is not None:
         payload["output"] = output

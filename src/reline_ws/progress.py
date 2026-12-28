@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Any, Awaitable, Callable
 
 from .errors import RunError
+from .protocol import E_WARNING
 
 SendEvent = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -136,8 +137,6 @@ class ProgressTracker:
         self._last_sent = -MIN_INTERVAL_S
         self._bytes_done = 0
         self._bytes_total = 0
-        #: what the run had to skip without failing; ends up in `done.warnings`
-        self.warnings: list[dict[str, Any]] = []
 
     # -- state -----------------------------------------------------------
 
@@ -151,10 +150,10 @@ class ProgressTracker:
 
     # -- public API ------------------------------------------------------
 
-    def warn(self, problem: RunError) -> None:
-        """Something went wrong and the run goes on: the user hears of it at the
-        end instead of finding pages missing later."""
-        self.warnings.append(problem.payload())
+    async def warn(self, problem: RunError) -> None:
+        """Something went wrong and the run goes on: the user hears of it at once
+        instead of finding pages missing later."""
+        await self._send(E_WARNING, problem.payload())
 
     async def begin_phase(self, phase: Phase) -> None:
         """Enter a phase: the bar goes back to zero and takes its own clock.

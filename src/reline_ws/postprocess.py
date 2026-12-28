@@ -202,7 +202,7 @@ async def run_postprocess(
     problem = _psd_problem(state, processed_dir, source_dir)
     if problem is not None:
         problem.at = at
-        tracker.warn(problem)
+        await tracker.warn(problem)
     return True
 
 

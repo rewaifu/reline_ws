@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import os
 import shutil
@@ -18,7 +19,7 @@ from unittest import mock
 from _harness import Checks, finish
 
 from reline_ws.preprocess import StepState, _run_unarchive, archives, run_preprocessors
-from reline_ws.preprocess.archives import dearchive, find_archives
+from reline_ws.preprocess.archives import choose_folders, dearchive, find_archives
 from reline_ws.preprocess.models import find_installed, install_model, rewrite_upscale_models
 from reline_ws.progress import ProgressTracker, preprocess_windows
 
@@ -51,64 +52,157 @@ def packed(files: dict[str, bytes]) -> bytes:
 def lay_out(root: str, files: dict[str, bytes]) -> None:
     for name, body in files.items():
         os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
-        with open(os.path.join(root, name), "wb") as handle:
-            handle.write(body)
+        if not name.endswith("/"):
+            with open(os.path.join(root, name), "wb") as handle:
+                handle.write(body)
 
 
 def files_in(root: str) -> list[str]:
-    return sorted(os.path.relpath(os.path.join(folder, name), root) for folder, _, names in os.walk(root) for name in names)
+    """…and the empty folders, those end with a slash."""
+    found = [os.path.join(folder, name) for folder, folders, names in os.walk(root) for name in (names if folders or names else [""])]
+    return sorted(os.path.relpath(path, root) + "/" * path.endswith("/") for path in found)
 
 
 def check_unarchive(checks: Checks, tmp: str) -> None:
     page = packed({"1.png": b"new"})
     two_pages = packed({"1.png": b"new", "2.png": b"new"})
-    from_a_mac = packed({"1.png": b"new", "._1.png": b"", "__MACOSX/._1.png": b""})
+    volume = packed({"1.png": b"new", "c.zip": page})
+    pair = packed({"c.cbz": page, "c.zip": page})
+    from_a_mac = packed({"1.png": b"new", "._1.png": b"", "__MACOSX/._1.png": b"", "._mine/2.png": b"new"})
     for name, before, after in (
-        ("every archive in the folder gets a folder of its name", {"raws/a.zip": page, "raws/b.cbz": page, "raws/vol/c.zip": page}, ["raws/a/1.png", "raws/b/1.png", "raws/vol/c/1.png"]),
-        ("a folder without archives stays as it is", {"raws/1.png": b"old"}, ["raws/1.png"]),
-        ("a folder that is not there is filled from the archive of its name", {"raws.cbz": page, "raws.a.cbz": two_pages}, ["raws.a.cbz", "raws/1.png"]),
-        ("…and so is an empty one", {"raws/.DS_Store": b"", "raws.cbz": page}, ["raws/.DS_Store", "raws/1.png"]),
-        ("…but not one with files", {"raws/1.png": b"old", "raws.cbz": page}, ["raws.cbz", "raws/1.png"]),
-        ("…unless a killed run was filling it", {"raws/1.png": b"new", "raws.reline.part/2.png": b"new", "raws.cbz": two_pages}, ["raws/1.png", "raws/2.png"]),
-        ("half an archive from a killed run is not looked into", {"raws/a.reline.part/half.zip": b"PK", "raws/a.zip": page}, ["raws/a/1.png"]),
-        ("the service files of a Mac stay in the archive", {"raws/a.zip": from_a_mac, "raws/._a.zip": b""}, ["raws/._a.zip", "raws/a/1.png"]),
+        ("every archive in the folder gets a folder of its name", {"raws/a.zip": page, "raws/b.cbz": page}, ["raws/a/1.png", "raws/b/1.png"]),
+        ("…and so do those in subfolders and in other archives", {"raws/vol/a.zip": page, "raws/b.zip": volume}, ["raws/b/1.png", "raws/b/c/1.png", "raws/vol/a/1.png"]),
+        ("a folder without archives stays as it is", {"raws/1.png": b"old", "raws.zip": page}, ["raws.zip", "raws/1.png"]),
+        ("two archives of one name do not mix their pages", {"raws/a.zip": page, "raws/b.cbz": page, "raws/b.zip": two_pages}, ["raws/a/1.png", "raws/b_cbz/1.png", "raws/b_zip/1.png", "raws/b_zip/2.png"]),
+        ("…nor do those inside another archive", {"raws/a.zip": pair}, ["raws/a/c_cbz/1.png", "raws/a/c_zip/1.png"]),
+        ("the packed results of the run stay", {"raws/a.zip": page, "raws/output.zip": page, "raws/output/b.zip": page}, ["raws/a/1.png", "raws/output.zip", "raws/output/b.zip"]),
+        ("what a killed run has left is thrown away", {"raws/a.zip.reline.part/half.zip": b"PK", "raws/a.zip": page}, ["raws/a/1.png"]),
+        ("the service files of a Mac stay in the archive", {"raws/a.zip": from_a_mac, "raws/._a.zip": b""}, ["raws/._a.zip", "raws/a/._mine/2.png", "raws/a/1.png", "raws/a/__MACOSX/"]),
     ):
-        for target in ("raws", "raws/", "raws.zip"):
+        for folder in ("raws", "raws/"):
             root = tempfile.mkdtemp(dir=tmp)
             lay_out(root, before)
-            _run_unarchive(StepState(), os.path.join(root, target))
-            checks.eq(f"{name}: asked for {target}", files_in(root), after)
+            outputs = [root, os.path.join(root, "raws", "output")]
+            _run_unarchive(StepState(), os.path.join(root, folder), outputs)
+            checks.eq(f"{name}: {folder}", files_in(root), after)
 
     root = tempfile.mkdtemp(dir=tmp)
-    before = {"raws/a.zip": page, "raws/b.cbz": page, "raws/b.zip": page}
-    lay_out(root, before)
-    checks.fails("two archives for one folder are refused", "archives_collide", _run_unarchive, StepState(), os.path.join(root, "raws"))
-    checks.eq("…before anything is unpacked", files_in(root), sorted(before))
+    checks.raises("a folder that is not there is an error", FileNotFoundError, _run_unarchive, StepState(), os.path.join(root, "raws"))
+
+    for name, archived, folders in (
+        ("alone, an archive goes to the folder of its name", ["a.zip", "vol/a.rar"], ["a", "vol/a"]),
+        ("next to one of the same name the extension is added", ["a.7z", "a.rar", "a.tar.gz"], ["a_7z", "a_rar", "a_tar_gz"]),
+        ("…also when the letter case differs", ["A.rar", "a.zip"], ["A_rar", "a_zip"]),
+        ("…or the way an accent is written", ["\u00e9.rar", "e\u0301.zip"], ["\u00e9_rar", "e\u0301_zip"]),
+        ("…and the folder of a third archive is not taken", ["a.rar", "a.zip", "a_zip.7z"], ["a_rar", "a_zip_zip", "a_zip"]),
+        ("…nor one that was given already", ["a.tar.gz", "a.zip", "a_tar.gz", "a_tar.zip"], ["a_tar_gz", "a_zip", "a_tar_gz_gz", "a_tar_zip"]),
+    ):
+        chosen = choose_folders([f"/raws/{path}" for path in archived])
+        checks.eq(name, [*chosen.values()], [f"/raws/{path}" for path in folders])
 
     root = tempfile.mkdtemp(dir=tmp)
-    lay_out(root, {"raws/vol.zip": packed({"a.zip": b"broken", "b.zip": page})})
-    broken = os.path.join(root, "raws", "vol", "a.zip")
-    error = checks.fails("a broken archive inside another one is named", "archive_invalid", _run_unarchive, StepState(), os.path.join(root, "raws"))
-    checks.eq("…by its path", error.params["path"], broken)
-    os.remove(broken)
+    lay_out(root, {"raws/b.cbz": page, "raws/b.zip": page})
+    _run_unarchive(StepState(), os.path.join(root, "raws"), [os.path.join(root, "raws", "b_zip")])
+    checks.eq("no archive is unpacked into the folder of the result", files_in(root), ["raws/b_cbz/1.png", "raws/b_zip_zip/1.png"])
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"raws/a.zip": pair, "raws/b.cbz": page, "raws/b.zip": page, **{f"raws/{number}.{kind}": page for number in "123" for kind in ("cbz", "zip")}})
+    state = StepState()
+    _run_unarchive(state, os.path.join(root, "raws"))
+    lay_out(root, {"alone/a.zip": page, "alone/b.zip": page})
+    _run_unarchive(state, os.path.join(root, "alone"))
+    told = [(problem.code.value, problem.params["path"], problem.params["count"], problem.params["names"]) for problem in state.warnings]
+    checks.eq(
+        "the user hears of archives of one name as they are met, and only of them",
+        told,
+        [
+            ("archives_same_name", os.path.join(root, "raws"), 8, ["1_cbz", "1_zip", "2_cbz", "2_zip", "3_cbz"]),
+            ("archives_same_name", os.path.join(root, "raws", "a.zip"), 2, ["c_cbz", "c_zip"]),
+        ],
+    )
+
+    spoiled = packed({"1.png": b"new", "b.zip": b"broken"})
+    for name, before, path in (
+        ("a broken archive", {"raws/a.zip": page, "raws/b.zip": b"broken", "raws/c.zip": page}, "raws/b.zip"),
+        ("…inside another archive", {"raws/a.zip": spoiled}, "raws/a.zip/b.zip"),
+        ("…of the same name as another one", {"raws/a.cbz": page, "raws/a.zip": spoiled}, "raws/a.zip/b.zip"),
+    ):
+        root = tempfile.mkdtemp(dir=tmp)
+        lay_out(root, before)
+        for start in ("first", "second"):
+            error = checks.fails(f"{name} stops the unpacking, {start} start", "archive_invalid", _run_unarchive, StepState(), os.path.join(root, "raws"))
+            checks.eq("…is named by the place to look for it", os.path.relpath(error.params["path"], root), path)
+            checks.eq("…and everything is as it was", files_in(root), sorted(before))
+
+    both = packed({"c.zip": page, "c/1.png": b"old"})
+    many = {f"raws/{number}.zip": page for number in range(7)}
+    for name, before, path, count, names in (
+        ("a folder with the name of an archive", {"raws/a.zip": page, "raws/b.zip": page, "raws/b/2.png": b"old"}, "raws", 1, ["b"]),
+        ("…also an empty one", {"raws/vol/b.zip": page, "raws/vol/b/": b""}, "raws", 1, ["vol/b"]),
+        ("…or a file", {"raws/b.zip": page, "raws/b": b"old"}, "raws", 1, ["b"]),
+        ("…or one of the two for archives of one name", {"raws/b.cbz": page, "raws/b.zip": page, "raws/b_zip/2.png": b"old"}, "raws", 1, ["b_zip"]),
+        ("…or one that lies in an archive next to another", {"raws/a.zip": both, "raws/b.zip": page}, "raws/a.zip", 1, ["c"]),
+        ("many such folders", {**many, **{path.removesuffix(".zip") + "/2.png": b"old" for path in many}}, "raws", 7, ["0", "1", "2", "3", "4"]),
+    ):
+        root = tempfile.mkdtemp(dir=tmp)
+        lay_out(root, before)
+        error = checks.fails(f"{name} stops the unpacking", "archive_folder_exists", _run_unarchive, StepState(), os.path.join(root, "raws"))
+        checks.eq("…and is named", (os.path.relpath(error.params["path"], root), error.params["count"], error.params["names"]), (path, count, names))
+        checks.eq("…and nothing is unpacked", files_in(root), sorted(before))
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"raws/b.zip": page})
+    os.symlink("nowhere", os.path.join(root, "raws", "b"))
+    checks.fails("a link that leads nowhere is in the way as well", "archive_folder_exists", _run_unarchive, StepState(), os.path.join(root, "raws"))
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"raws/b.cbz": page, "raws/b.zip": page, "raws/b/2.png": b"old"})
     _run_unarchive(StepState(), os.path.join(root, "raws"))
-    checks.eq("…and without it the rest is unpacked", files_in(root), ["raws/vol/b/1.png"])
+    checks.eq("a folder that no archive goes to is left alone", files_in(root), ["raws/b/2.png", "raws/b_cbz/1.png", "raws/b_zip/1.png"])
 
     root = tempfile.mkdtemp(dir=tmp)
-    lay_out(root, {"raws.cbz": two_pages})
-    moved: list[str] = []
-    move = os.replace
+    lay_out(root, {"raws/a.cbz": page, "raws/a.zip": page})
+    remove = archives.Path.unlink
 
-    def move_one(source: str, target: str) -> None:
-        if moved:
-            raise OSError("the disk is gone")
-        moved.append(target)
-        move(source, target)
+    def locked(path: archives.Path, **options: Any) -> None:
+        if path.name == "a.zip":
+            raise PermissionError("the file is in use")
+        remove(path, **options)
 
-    with mock.patch.object(os, "replace", move_one):
-        checks.raises("a lost disk leaves a folder half filled", OSError, _run_unarchive, StepState(), os.path.join(root, "raws"))
-    _run_unarchive(StepState(), os.path.join(root, "raws"))
-    checks.eq("…and the next start fills it", files_in(root), ["raws/1.png", "raws/2.png"])
+    with mock.patch.object(archives.Path, "unlink", locked):
+        checks.raises("an archive that cannot be deleted is an error", PermissionError, _run_unarchive, StepState(), os.path.join(root, "raws"))
+    checks.eq("…and the pages are kept once, packed or not", files_in(root), ["raws/a.zip", "raws/a_cbz/1.png"])
+
+    def torn(path: archives.Path, **options: Any) -> None:
+        remove(path, **options)
+        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+
+    with mock.patch.object(archives.Path, "unlink", torn):
+        checks.raises("…so is one that is gone all the same", OSError, _run_unarchive, StepState(), os.path.join(root, "raws"))
+    checks.eq("…and its pages stay", files_in(root), ["raws/a/1.png", "raws/a_cbz/1.png"])
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {f"raws/{name}": page for name in ("a.zip", "b.zip", "c.cbz", "c.zip")})
+    unpack = archives.patoolib.extract_archive
+    state = StepState()
+
+    def meanwhile(archive: str, **options: Any) -> None:
+        unpack(archive, **options)
+        checks.eq("the archives are counted before the first one is out", state.total, 4)
+        if archive.endswith("c.zip"):
+            lay_out(root, {"raws/a.zip": two_pages})
+            os.remove(os.path.join(root, "raws", "b.zip"))
+
+    with mock.patch.object(archives.patoolib, "extract_archive", meanwhile):
+        _run_unarchive(state, os.path.join(root, "raws"))
+    checks.eq("an archive replaced during the unpacking is unpacked again", files_in(root), ["raws/a/1.png", "raws/a/2.png", "raws/b/1.png", "raws/c_cbz/1.png", "raws/c_zip/1.png"])
+    checks.eq("…and the user does not hear of the others twice", len(state.warnings), 1)
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"raws/a.zip": two_pages})
+    with mock.patch.object(os, "replace", side_effect=OSError("the disk is gone")):
+        checks.raises("a disk lost at the very end", OSError, _run_unarchive, StepState(), os.path.join(root, "raws"))
+    checks.eq("…leaves the archive and no folder", files_in(root), ["raws/a.zip"])
 
     root = tempfile.mkdtemp(dir=tmp)
     lay_out(root, {"mine/1.png": b"old", "raws/2.png": b"old"})
@@ -117,13 +211,12 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
         link.type, link.linkname = tarfile.SYMTYPE, os.path.join(root, "mine")
         archive.addfile(link)
     _run_unarchive(StepState(), os.path.join(root, "raws"))
-    checks.eq("a link in an archive does not take away the files it leads to", files_in(root), ["mine/1.png", "raws/2.png"])
+    checks.eq("a link in an archive does not take away the files it leads to", files_in(root), ["mine/1.png", "raws/2.png", "raws/a/"])
 
     root = tempfile.mkdtemp(dir=tmp)
     lay_out(root, {"raws/a.zip": two_pages})
     at_work: list[str] = []
     seen: list[int] = []
-    unpack = archives.patoolib.extract_archive
 
     def slowly(archive: str, **options: Any) -> None:
         at_work.append(archive)
@@ -213,19 +306,6 @@ def main() -> int:
             [name for name, finished in events if finished],
             ["pack.zip", "inner.tar.gz"],
         )
-
-        # a re-run must land the same files, not copies: the unpacker renames
-        # collisions, so extracting into a populated folder doubles the input
-        again = os.path.join(tmp, "again")
-        os.makedirs(again)
-        make_zip(os.path.join(again, "pack.zip"), {"a.png": b"a", "b.png": b"b"})
-        dearchive(again)
-        dearchive_path = os.path.join(again, "pack")
-        checks.eq("first unpack lands both files", sorted(os.listdir(dearchive_path)), ["a.png", "b.png"])
-        make_zip(os.path.join(again, "pack.zip"), {"a.png": b"a", "b.png": b"b"})
-        dearchive(again)
-        checks.eq("unpacking again does not duplicate", sorted(os.listdir(dearchive_path)), ["a.png", "b.png"])
-        checks.eq("…and leaves no staging folder", [n for n in os.listdir(again) if n.endswith(".part")], [])
         checks.true("the source archive is gone", not os.path.exists(os.path.join(room, "pack.zip")))
         checks.true("nested archive unpacked in place", os.path.isfile(os.path.join(room, "pack", "data", "inner", "img.png")))
 
@@ -233,14 +313,14 @@ def main() -> int:
 
         # -- orchestration + progress ----------------------------------
         base = os.path.join(tmp, "base")
-        os.makedirs(base)
-        make_zip(os.path.join(base, "raws.zip"), {"a.png": b"a", "b.png": b"b"})
+        page = packed({"a.png": b"a"})
+        lay_out(base, {"raws/ch1.zip": page, "raws/ch2.zip": page})
         # a model that is NOT installed yet, otherwise the step is a no-op
         fresh = os.path.join(tmp, "4x_d.tar.xz")
         make_zip(fresh, {"4x_d.pth": b"weights-d" * 2048})
         preprocess = [
             {"type": "download", "options": {"name": "4x_d", "url": "file://" + fresh}},
-            {"type": "unarchive", "options": {"path": "raws.zip"}},
+            {"type": "unarchive", "options": {"path": "raws"}},
         ]
         job_nodes = [{"type": "upscale", "options": {"model": "4x_d"}}]
         recorder = Recorder()
@@ -258,14 +338,26 @@ def main() -> int:
         checks.true("download reports bytes", any(frame.get("bytes_done", 0) > 0 for frame in download_frames))
         checks.eq("download is labelled with the model", download_frames[0]["label"], "4x_d")
         unpack_frames = [frame for frame in recorder.frames if frame["stage"] == "unarchive"]
-        checks.eq("unpack counts archives", (unpack_frames[-1]["done"], unpack_frames[-1]["total"]), (1, 1))
-        checks.eq("unpack is labelled with the archive", unpack_frames[0]["label"], "raws.zip")
-        checks.true("unpacked into its folder", os.path.isfile(os.path.join(base, "raws", "a.png")))
-        checks.true("source archive removed", not os.path.exists(os.path.join(base, "raws.zip")))
+        checks.eq("unpack counts archives", (unpack_frames[-1]["done"], unpack_frames[-1]["total"]), (2, 2))
+        checks.eq("unpack is labelled with the archive", unpack_frames[-1]["label"], "ch2.zip")
+        checks.eq("the archives are gone, their pages are there", files_in(base), ["raws/ch1/a.png", "raws/ch2/a.png"])
         checks.eq("upscale node repointed at the installed model", job_nodes[0]["options"]["model"], os.path.join(models, "4x_d.pth"))
 
         cancel.set()
         checks.eq("a cancelled run reports nothing new", asyncio.run(run()), False)
+
+        cancel.clear()
+        lay_out(base, {"raws/ch4.zip": page, "raws/ch5.zip": page})
+        unpack = archives.patoolib.extract_archive
+
+        def stopped(archive: str, **options: Any) -> None:
+            unpack(archive, **options)
+            cancel.set()
+            time.sleep(0.5)
+
+        with mock.patch.object(archives.patoolib, "extract_archive", stopped):
+            checks.eq("a run is stopped while it unpacks", asyncio.run(run()), False)
+        checks.eq("…and no archive is deleted", files_in(base), ["raws/ch1/a.png", "raws/ch2/a.png", "raws/ch4.zip", "raws/ch5.zip"])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -79,8 +79,8 @@ Two rules for whoever changes this code:
 What is refused before anything runs: an upscale this machine may not do (before its model is
 downloaded), an empty path (joined onto `--root` it would *be* the root), a preprocessor this version
 does not know, a reader folder that is not there (unless an archive or an earlier writer makes it),
-and `cleandir` on a folder that holds the root, the models, the saved presets, the images the run is
-about to read or what it is about to unpack (links are followed).
+and `cleandir` on a folder that holds the root, the models, the saved presets or the images the run
+is about to read (links are followed).
 
 Everything else that can refuse a run — not one image that opens, no backgrounds for the PSDs, an
 unknown option, a broken model, an output folder that cannot be made — comes after the downloads and
@@ -322,8 +322,8 @@ Findings of the review that shaped the code:
 * **A reader folder that is not mounted is named.** Upstream `_scandir` logs
   the `OSError` and returns an empty list, so a path visible in the UI but
   missing on the runner finished with zero images and a green `done`. The
-  folder is checked at the start and after unpacking (an `unarchive` legitimately
-  creates its own) and the error carries the resolved path.
+  folder is checked at the start and after unpacking (it may come out of an
+  archive) and the error carries the resolved path.
 * **Zero images is a failure.** If every reader of a pipeline comes up empty —
   no files, or none that can be read — the run ends with `no_images` or
   `images_unreadable` instead of a success over nothing.

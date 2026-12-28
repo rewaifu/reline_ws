@@ -37,7 +37,7 @@ from reline_ws.errors import MAX_DETAIL, Code, RunError, explain, in_worker, loc
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs, check_device, holds, sources_of
 from reline_ws.preprocess import run_preprocessors
-from reline_ws.preprocess.archives import dearchive
+from reline_ws.preprocess.archives import extract
 from reline_ws.preprocess.models import install_model
 from reline_ws.progress import ProgressTracker, preprocess_windows
 from reline_ws.session import Connection
@@ -426,16 +426,16 @@ def check_archives(checks: Checks, tmp: str) -> None:
             handle.write(body)
         return path
 
+    out = os.path.join(room, "out")
     broken = put("broken.zip", b"PK\x03\x04 and then nothing")
-    error = checks.fails("a broken archive is named", "archive_invalid", dearchive, broken)
+    error = checks.fails("a broken archive is named", "archive_invalid", extract, broken, out)
     checks.eq("…by its path", error.params["path"], broken)
     checks.true(f"…with the unpacker's answer, not its command line: {error.params['reason']}", re.fullmatch(r"\S+ exited with status \d+", error.params["reason"]))
     checks.true("…which the traceback keeps", "returned non-zero exit status" in error.payload()["detail"])
     checks.true("…and kept", os.path.exists(broken))
-    checks.fails("a text file is no archive", "archive_invalid", dearchive, put("notes.zip", b"plain text\n"))
+    checks.fails("a text file is no archive", "archive_invalid", extract, put("notes.zip", b"plain text\n"), out)
     # interactive, the unpacker asks for the password on the server's terminal
-    checks.fails("an archive with a password fails instead of asking", "archive_invalid", dearchive, put("locked.zip", LOCKED_ZIP))
-    checks.eq("no half-unpacked folder stays behind", [name for name in os.listdir(room) if name.endswith(".part")], [])
+    checks.fails("an archive with a password fails instead of asking", "archive_invalid", extract, put("locked.zip", LOCKED_ZIP), out)
 
 
 # -- preprocessors: the root is not a target -------------------------------------
@@ -458,7 +458,7 @@ async def check_cleandir(checks: Checks, tmp: str) -> None:
     checks.eq("…and nothing was touched", [len(os.listdir(folder)) for folder in (source, target, models)], [1, 1, 1])
 
     done = await clean("out", [reader("src"), writer("out")])
-    checks.eq("an output folder is what it is for", (done["ok"], os.listdir(target)), (True, ["a.png"]))
+    checks.eq("an output folder is what it is for", (done["ok"], "warnings" in done, os.listdir(target)), (True, False, ["a.png"]))
 
     # two passes: the second reads what the first wrote, so emptying it is right
     passes = [reader("src"), writer("tmp"), reader("tmp"), writer("out")]
@@ -469,15 +469,36 @@ async def check_cleandir(checks: Checks, tmp: str) -> None:
     checks.eq("a folder does not hold its neighbour", holds("/data/out", "/data/out2"), False)
 
     # -- a second start of the same config: the archive is gone, its folder is not --
-    pack = os.path.join(root, "ch01.zip")
+    pack = os.path.join(root, "raws", "vol", "ch01.zip")
+    os.makedirs(os.path.dirname(pack))
     with zipfile.ZipFile(pack, "w") as archive:
         archive.write(os.path.join(source, "a.png"), "a.png")
-    config = {"nodes": [reader("ch01"), writer("out")], "preprocess": [{"type": "unarchive", "options": {"path": "ch01.zip"}}]}
+    config = {"nodes": [reader("raws/vol/ch01"), writer("out")], "preprocess": [{"type": "unarchive", "options": {"path": "raws"}}]}
     checks.eq("an archive is unpacked and removed", ((await run(config, root=root))["ok"], os.path.exists(pack)), (True, False))
     checks.eq("…so the same config starts again", (await run(config, root=root))["ok"], True)
-    config["preprocess"][0]["options"]["path"] = "ch02.zip"
-    done = await run(config, root=root)
-    checks.eq("an archive that never was is an error", (code_of({"d": done}), done["failure"]["params"]["path"]), ("archive_not_found", os.path.join(root, "ch02.zip")))
+    make_zip(os.path.join(root, "pack.zip"), {})
+    for name, path, code in (("a folder that is not there", "nowhere", "path_not_found"), ("an archive in place of the folder", "pack.zip", "path_conflict")):
+        done = await run({"nodes": [reader(path), writer("out")], "preprocess": [{"type": "unarchive", "options": {"path": path}}]}, root=root)
+        checks.eq(f"{name} is an error of its reader", (code_of({"d": done}), done["failure"]["at"]["node"]), (code, "folder_reader"))
+
+    page = open(os.path.join(source, "a.png"), "rb").read()
+    for name in ("raws/b.cbz", "raws/b.zip", "spoiled/c.cbz"):
+        os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+        make_zip(os.path.join(root, name), {"a.png": page})
+    stuck = os.path.join(target, "stuck")
+    make_image(os.path.join(stuck, "old.png"))
+    preprocess = [{"type": "cleandir", "options": {"path": "out"}}, {"type": "unarchive", "options": {"path": "raws"}}]
+    unpacked = ("archives_same_name", {"section": "preprocess", "index": 1, "node": "unarchive"})
+    cleaned = ("clean_incomplete", {"section": "preprocess", "index": 0, "node": "cleandir"})
+    expected = [unpacked, cleaned] if no_access(stuck) else [unpacked]
+    done = await run({"nodes": [reader("raws/b_zip"), writer("out")], "preprocess": preprocess}, root=root)
+    os.chmod(stuck, 0o755)
+    checks.eq("the warnings of the preprocessors name their place", (done["ok"], [(item["code"], item["at"]) for item in done["warnings"]]), (True, expected))
+    with open(os.path.join(root, "spoiled", "c.zip"), "wb") as handle:
+        handle.write(b"broken")
+    preprocess = [{"type": "unarchive", "options": {"path": "spoiled"}}]
+    done = await run({"nodes": [reader("spoiled"), writer("new")], "preprocess": preprocess}, root=root)
+    checks.eq("…and are not lost when the step fails", (code_of({"d": done}), [item["code"] for item in done["warnings"]]), ("archive_invalid", ["archives_same_name"]))
 
 
 async def check_cancelled_worker(checks: Checks) -> None:

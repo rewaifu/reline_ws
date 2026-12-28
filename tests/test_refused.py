@@ -149,12 +149,12 @@ async def check_layouts(checks: Checks, tmp: str) -> None:
     root = os.path.join(tmp, "packed")
     make_image(os.path.join(root, "out", "old.png"))
     before = tree(root)
-    config = {"nodes": [reader("ch1"), writer("out")], "preprocess": [*clean("out"), unarchive("ch1.zip")]}
+    config = {"nodes": [reader("raws/ch1"), writer("out")], "preprocess": [*clean("out"), unarchive("raws")]}
     done = await run(config, root=root)
-    checks.eq("no archive: the previous result stays", (code_of({"d": done}), tree(root)), ("archive_not_found", before))
+    checks.eq("no folder to unpack: the previous result stays", (code_of({"d": done}), tree(root)), ("path_not_found", before))
     checks.eq("…and the entry is counted the way it was sent", done["failure"]["at"]["index"], 1)
 
-    pack(os.path.join(root, "ch1.zip"), "a.png")
+    pack(os.path.join(root, "raws", "ch1.zip"), "a.png")
     conn = Connection(FakeSocket(), BusyGate())
     done = await start(conn, config, root)
     checks.eq("an archive is unpacked, and the run starts clean", (done["ok"], tree(os.path.join(root, "out"))), (True, ["a.png"]))
@@ -162,43 +162,41 @@ async def check_layouts(checks: Checks, tmp: str) -> None:
     phases = [(phase, [frame["percent"] for frame in group]) for phase, group in groupby(frames, lambda frame: frame["phase"])]
     checks.eq("the bar still fills twice", [(phase, bar[0], bar[-1], bar == sorted(bar)) for phase, bar in phases], [("preprocess", 0, 100, True), ("process", 0, 100, True)])
     labels = [label for label, _ in groupby(frame.get("label") for frame in frames if frame["stage"] == "unarchive")]
-    checks.eq("…with the emptying at the end of the first one", labels, ["ch1.zip", "out"])
+    checks.eq("…with the emptying at the end of the first one", labels, ["raws", "ch1.zip", "out"])
+
+    pack(os.path.join(root, "raws", "ch1.zip"), "a.png")
+    before = tree(root)
+    done = await run(config, root=root)
+    checks.eq("a folder with the name of an archive: nothing changes, the previous result stays", (code_of({"d": done}), tree(root)), ("archive_folder_exists", before))
+    checks.eq("…and it is an error of the unpacking", done["failure"]["at"]["node"], "unarchive")
 
 
 async def check_archives(checks: Checks, tmp: str) -> None:
-    """An archive is deleted once it is unpacked. Were its folder emptied after that, the
-    pages would be gone for good, and the run would still end well."""
-    for number, (name, nodes, folder, archive) in enumerate((
-        ("a config without nodes", [], "work", "work.zip"),
-        ("a second pass to read it", [reader("raws"), writer("work"), reader("work"), writer("out")], "work", "work.zip"),
-        ("a reader of the folder around it", [everything("all"), writer("out")], "all/ch1", "all/ch1.zip"),
-        ("a whole folder of archives", [everything("all"), writer("out")], "all/ch1", "all"),
-    )):
-        root = os.path.join(tmp, f"archive{number}")
-        make_image(os.path.join(root, "raws", "a.png"))
-        make_image(os.path.join(root, "all", "a.png"))
-        pack(os.path.join(root, "work.zip"), "b.png")
-        pack(os.path.join(root, "all", "ch1.zip"), "b.png")
-        before = tree(root)
-        done = await run({"nodes": nodes, "preprocess": [*clean(folder), unarchive(archive)]}, root=root)
-        checks.eq(f"nothing is unpacked into a folder that is to be emptied: {name}", (code_of({"d": done}), tree(root)), ("clean_refused", before))
-
-    # -- the usual layout: the output inside the unpacked folder ------------------------
+    """The run would put its pages over the unpacked results, and their archive is gone by then."""
     root = os.path.join(tmp, "unpacked")
     make_image(os.path.join(root, "raws", "output", "old.png"))
     pack(os.path.join(root, "raws", "output", "old.zip"), "old.png")
-    pack(os.path.join(root, "raws.zip"), "ch1/a.png")
+    pack(os.path.join(root, "raws", "ch1.zip"), "a.png")
     want = ["raws", "raws/ch1", "raws/ch1/a.png", "raws/output", "raws/output/a.png"]
-    for name, code, more in (
-        ("an output inside the unpacked folder is emptied and filled", None, []),
-        ("…and again: the archive is gone", None, []),
-        ("…but the result packed by the user would be unpacked into the folder to be emptied", "clean_refused", ["raws/output.zip"]),
+    for name, cleaned, more in (
+        ("an output inside the folder of archives is emptied and filled", "raws/output", []),
+        ("…and again: the archive is gone, the result packed by the user stays", "raws/output", ["raws/output.zip"]),
+        ("…also when it is not emptied, and so does the archive of a folder that is", "raws/ch2", ["raws/ch2.zip", "raws/output.zip"]),
     ):
         for path in more:
             pack(os.path.join(root, path), "a.png")
-        config = {"nodes": [reader("raws/ch1"), writer("raws/output")], "preprocess": [*clean("raws/output"), unarchive("raws.zip")]}
+        config = {"nodes": [reader("raws/ch1"), writer("raws/output")], "preprocess": [*clean(cleaned), unarchive("raws")]}
         done = await run(config, root=root)
-        checks.eq(name, (code_of({"d": done}), tree(root)), (code, sorted(want + more)))
+        checks.eq(name, (code_of({"d": done}), tree(root)), (None, sorted(want + more)))
+
+    os.remove(os.path.join(root, "raws", "output.zip"))
+    pack(os.path.join(root, "raws", "ch3.zip"), "a.png")
+    done = await run({"nodes": [reader("raws/ch3"), writer("third")], "preprocess": [unarchive("raws/ch3"), unarchive("raws")]}, root=root)
+    checks.eq("a folder is unpacked before those that come out of it", (code_of({"d": done}), tree(os.path.join(root, "third"))), (None, ["a.png"]))
+
+    config = {"nodes": [reader("raws/ch1"), writer("first"), reader("first"), writer("second")], "preprocess": [unarchive("first")]}
+    done = await run(config, root=root)
+    checks.eq("there is nothing to unpack in a folder that the run itself makes", (code_of({"d": done}), tree(os.path.join(root, "second"))), (None, ["a.png"]))
 
 
 async def check_links(checks: Checks, tmp: str) -> None:

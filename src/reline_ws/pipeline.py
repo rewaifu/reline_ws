@@ -207,7 +207,9 @@ def check_readers(nodes: list[dict], unpacked: list[str]) -> list[PlanStep]:
             continue
         if step.is_writer:
             made.append(step.path)
-        elif not any(holds(folder, step.path) for folder in unpacked):
+        elif not any(
+            holds(folder, step.path) and not holds(step.path, folder) for folder in unpacked
+        ):
             with located(path=step.path, **step.at):
                 check_source(step.path, made, folder=isinstance(step.node, FolderReaderNode))
     return steps

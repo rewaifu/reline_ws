@@ -66,10 +66,9 @@ class Code(str, Enum):
     DOWNLOAD_NOT_MODEL = "download_not_model"
 
     # -- archives --------------------------------------------------------
-    ARCHIVE_NOT_FOUND = "archive_not_found"
     ARCHIVE_INVALID = "archive_invalid"
     ARCHIVE_TOOL_MISSING = "archive_tool_missing"
-    ARCHIVES_COLLIDE = "archives_collide"
+    ARCHIVE_FOLDER_EXISTS = "archive_folder_exists"
 
     # -- the machine -----------------------------------------------------
     CUDA_UNAVAILABLE = "cuda_unavailable"
@@ -93,6 +92,7 @@ class Code(str, Enum):
     MODELS_UNAVAILABLE = "models_unavailable"
 
     # -- warnings of a finished run (`done.warnings`) --------------------
+    ARCHIVES_SAME_NAME = "archives_same_name"
     IMAGES_SKIPPED = "images_skipped"
     CLEAN_INCOMPLETE = "clean_incomplete"
     PSD_SKIPPED = "psd_skipped"

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 from ..environment import environment
 from ..errors import Code, RunError, explain, in_worker
 from ..pipeline import PipelineWs, check_device, check_input, check_readers, sources_of
-from ..preprocess import MODELS_DIR, paths_of, run_preprocessors, unpacked_folder
+from ..preprocess import MODELS_DIR, paths_of, run_preprocessors
 from ..progress import Phase, ProgressTracker, Stage, Window, pipeline_windows, preprocess_windows
 from ..protocol import (
     E_ACCEPTED,
@@ -261,8 +261,12 @@ async def _work(
         raise RunError(Code.EMPTY_PIPELINE, "pipeline is empty: nothing to do")
     await in_worker(check_device, nodes)
     # `cleandir` goes last, wherever the config has it: it deletes the previous result,
-    # so everything that can refuse the run has to come before it
-    preprocess = sorted(preprocess, key=lambda item: item.get("type") == "cleandir")
+    # so everything that can refuse the run has to come before it. A folder is unpacked
+    # before the folders inside it: they may come out of its archives
+    preprocess = sorted(
+        preprocess,
+        key=lambda item: (item.get("type") == "cleandir", *paths_of("unarchive", [item], root)),
+    )
     cleaned = paths_of("cleandir", preprocess, root)
 
     async def run_kinds(*kinds: str) -> bool:
@@ -284,7 +288,7 @@ async def _work(
     if preprocess:
         await tracker.begin_phase(Phase.PREPROCESS)
         await run_kinds()
-        unpacked = [unpacked_folder(path) for path in paths_of("unarchive", preprocess, root)]
+        unpacked = paths_of("unarchive", preprocess, root)
         await in_worker(check_readers, nodes, unpacked)
         if not await run_kinds("download", "unarchive"):
             return False

@@ -5,8 +5,8 @@ Three kinds, all real (WS_API.md, «Препроцессоры»):
 * `download` — installs an upscale model into the run's model folder (the
   `models` base from `start`, `RELINE_MODELS_DIR` when absent) and repoints every
   upscale node that asked for it by name (see `models.py`);
-* `unarchive` — unpacks every archive in a folder, given as `/raws` or `/raws.zip`;
-  an empty folder is filled from the archive of its name (see `archives.py`);
+* `unarchive` — unpacks the archives in a reader's folder and in its subfolders
+  (see `archives.py`);
 * `cleandir` — empties a writer's output folder before the run, so stale files
   from the previous run cannot mix with the new ones. Goes last, after the checks
   of the pipeline: a run that is refused keeps the previous result.
@@ -20,18 +20,17 @@ the run ends, while the worker finishes what it was doing in the background.
 from __future__ import annotations
 
 import asyncio
-import glob
 import logging
 import os
 import shutil
 import threading
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Collection
 
 from ..errors import Code, RunError, abandon, in_worker
-from ..pipeline import PATH_PREPROCESSORS, holds, place_of, resolve_path
+from ..pipeline import PATH_PREPROCESSORS, check_source, holds, place_of, resolve_path
 from ..progress import ProgressTracker, Stage, Window
-from .archives import STAGING, archive_beside, dearchive, find_archives, unpacked_folder
+from .archives import dearchive, find_archives
 from .models import install_model, normalize_options, rewrite_upscale_models
 
 logger = logging.getLogger("uvicorn.error")
@@ -51,8 +50,9 @@ class StepState:
     label: str | None = None
     bytes_done: int = 0
     bytes_total: int = 0
-    #: entries `cleandir` could not remove
-    left: int = 0
+    #: what the user should hear about, the loop passes it on
+    warnings: list[RunError] = field(default_factory=list)
+    stopped: bool = False
 
 
 def _stage_of(item: dict[str, Any]) -> tuple[Stage, str]:
@@ -88,8 +88,10 @@ def _run_download(state: StepState, models_dir: str, nodes: list[dict], options:
 _UNPACKING = threading.Lock()
 
 
-def _run_unarchive(state: StepState, target: str) -> None:
+def _run_unarchive(state: StepState, folder: str, outputs: Collection[str] = ()) -> None:
     def on_archive(name: str, finished: bool) -> None:
+        if state.stopped:
+            raise InterruptedError("the run was stopped")
         # the name labels the unpack while it runs; the counter only moves once
         # the archive is actually out (see `StepCallback`)
         state.label = name
@@ -97,16 +99,9 @@ def _run_unarchive(state: StepState, target: str) -> None:
             state.done += 1
 
     with _UNPACKING:
-        folder = unpacked_folder(os.path.abspath(target))
-        empty = all(name.startswith(".") for _, _, names in os.walk(folder) for name in names)
-        interrupted = os.path.isdir(f"{folder}{STAGING}")
-        archive = target if os.path.isfile(target) else None
-        if archive is None and (empty or interrupted):
-            archive = archive_beside(folder)
-        if archive is None and empty:
-            raise RunError(Code.ARCHIVE_NOT_FOUND, f"archive does not exist: {target}", path=target)
-        state.total = 1 if archive else len(find_archives(folder))
-        dearchive(archive or folder, on_archive)
+        check_source(folder, [*outputs], folder=True)
+        state.total = len(find_archives(folder, outputs))
+        dearchive(folder, on_archive, outputs, state.warnings.append)
         # nested archives can push the total up while we unpack
         state.total = max(state.total, state.done)
 
@@ -122,6 +117,7 @@ def _run_cleandir(state: StepState, target: str) -> None:
     if not os.path.isdir(target):
         state.done = 1
         return
+    left = 0
     for entry in os.listdir(target):
         path = os.path.join(target, entry)
         try:
@@ -131,7 +127,16 @@ def _run_cleandir(state: StepState, target: str) -> None:
                 os.remove(path)
         except OSError as exc:
             logger.warning("cleandir: cannot remove %s: %s", path, exc)
-            state.left += 1
+            left += 1
+    if left:
+        state.warnings.append(
+            RunError(
+                Code.CLEAN_INCOMPLETE,
+                f"{left} entries could not be removed from {target}",
+                path=target,
+                count=left,
+            )
+        )
     state.done = 1
 
 
@@ -151,10 +156,8 @@ def check_preprocess(preprocess: list[dict[str, Any]], root: str | None, keep: l
     on what it was meant to prepare. And `cleandir` never takes down a folder with
     something the run (or the machine) needs inside — the images it is about to
     read, the models, the saved presets, the root itself. One wrong path in the UI
-    would otherwise delete them all, and there is no undo. The pages of an archive are
-    among them: `cleandir` comes after `unarchive`, and the archive is gone by then.
+    would otherwise delete them all, and there is no undo.
     """
-    archives = paths_of("unarchive", preprocess, root)
     for position, item in enumerate(preprocess):
         kind = item.get("type")
         error: RunError | None = None
@@ -162,13 +165,7 @@ def check_preprocess(preprocess: list[dict[str, Any]], root: str | None, keep: l
             error = RunError(Code.UNKNOWN_NODE, f"unknown preprocessor: {kind}", type=str(kind))
         elif kind == "cleandir":
             target = resolve_path(str(normalize_options(item.get("options")).get("path")), root)
-            filled = [
-                unpacked_folder(path)
-                for archive in archives
-                for path in (archive, *glob.glob(f"{glob.escape(os.path.abspath(target))}.*"))
-                if holds(archive, path) or holds(unpacked_folder(archive), path)
-            ]
-            held = next((path for path in (*keep, *filled) if holds(target, path)), None)
+            held = next((path for path in keep if holds(target, path)), None)
             if held is not None:
                 error = RunError(
                     Code.CLEAN_REFUSED,
@@ -190,11 +187,18 @@ async def _run_step(
     worker: Any,
     path: str,
     at: dict[str, Any],
-) -> StepState | None:
-    """Run one blocking worker in a thread, streaming its progress. Returns what
-    the worker counted, or None when the run was cancelled meanwhile. `path` is
-    what it works on, for an error that does not say."""
+) -> bool:
+    """Run one blocking worker in a thread, streaming its progress and warnings.
+    Returns False when the run was cancelled meanwhile. `path` is what it works on,
+    for an error that does not say."""
     state = StepState()
+
+    def warn() -> None:
+        while state.warnings:
+            problem = state.warnings.pop(0)
+            problem.at = at
+            tracker.warn(problem)
+
     await tracker.open_stage(stage, window, label=label)
     task = asyncio.create_task(in_worker(worker, state, path=path, **at))
     while not task.done():
@@ -205,11 +209,14 @@ async def _run_step(
             bytes_done=state.bytes_done,
             bytes_total=state.bytes_total,
         )
+        warn()
         if cancel_event.is_set():
             logger.info("preprocess cancelled while %s was running", label)
+            state.stopped = True
             abandon(task)
-            return None
+            return False
         await asyncio.sleep(POLL_S)
+    warn()
     await task
     # closing frame of the step: forced, because a step faster than the
     # throttle interval would otherwise never report what it did
@@ -221,7 +228,7 @@ async def _run_step(
         bytes_total=state.bytes_total,
         force=True,
     )
-    return state
+    return True
 
 
 async def run_preprocessors(
@@ -260,17 +267,8 @@ async def run_preprocessors(
         elif item.get("type") == "cleandir":
             worker = lambda state, _t=target: _run_cleandir(state, _t)
         else:
-            worker = lambda state, _t=target: _run_unarchive(state, _t)
-        state = await _run_step(tracker, cancel_event, window, stage, label, worker, target, at)
-        if state is None:
+            outputs = [*paths_of("cleandir", preprocess, root), *paths_of("folder_writer", nodes, root)]
+            worker = lambda state, _t=target: _run_unarchive(state, _t, outputs)
+        if not await _run_step(tracker, cancel_event, window, stage, label, worker, target, at):
             return False
-        if state.left:
-            problem = RunError(
-                Code.CLEAN_INCOMPLETE,
-                f"{state.left} entries could not be removed from {target}",
-                path=target,
-                count=state.left,
-            )
-            problem.at = at
-            tracker.warn(problem)
     return True

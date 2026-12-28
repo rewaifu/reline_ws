@@ -411,7 +411,7 @@ async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
                             {"type": "level", "options": LEVEL_OPTIONS},
                             {"type": "folder_writer", "options": {"path": os.path.join(tmp, "out2"), "format": "png"}},
                         ],
-                        [{"type": "unarchive", "options": {"path": "pack.zip"}}],
+                        [{"type": "unarchive", "options": {"path": "."}}],
                     ),
                     "root": unpacked,
                 },
@@ -421,7 +421,7 @@ async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
         progress = [frame for frame in frames if frame["m"] == "progress"]
         unpack_frames = [frame for frame in progress if frame["d"]["stage"] == "unarchive"]
         checks.true("the unpack stage is reported", bool(unpack_frames))
-        checks.eq("…labelled with the archive", unpack_frames[0]["d"]["label"], "pack.zip")
+        checks.eq("…labelled with the archive", unpack_frames[-1]["d"]["label"], "pack.zip")
         checks.true("…and counted", unpack_frames[-1]["d"].get("total", 0) >= 1)
         checks.eq("the unpacked source was removed", os.path.exists(os.path.join(unpacked, "pack.zip")), False)
         checks.eq("the pipeline ran after the unpack", frames[-1]["d"]["ok"], True)

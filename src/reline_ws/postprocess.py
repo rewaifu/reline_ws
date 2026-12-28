@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .errors import MAX_NAMES, Code, RunError, abandon, explain, in_worker
+from .errors import MAX_NAMES, Code, RunError, explain, in_worker
 from .progress import ProgressTracker, Stage, Window
 
 logger = logging.getLogger("uvicorn.error")
@@ -56,7 +56,7 @@ def natural_key(name: str) -> list[int | str]:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
-def _collect_stems(folder: str) -> dict[str, str]:
+def _collect_stems(folder: str, state: "PostState") -> dict[str, str]:
     """File stem -> absolute path for every image directly inside `folder`.
 
     Only files `pepeline.read` can actually decode: a broken file is skipped
@@ -71,6 +71,8 @@ def _collect_stems(folder: str) -> dict[str, str]:
         logger.warning("postprocess: cannot list %s: %s", folder, exc)
         return found
     for entry in entries:
+        if state.stopped:
+            break
         stem, ext = os.path.splitext(entry)
         if ext.lower() not in IMAGE_EXTENSIONS or stem in found:
             continue
@@ -110,6 +112,7 @@ class PostState:
     total: int = 0
     #: stems whose PSD could not be composed
     skipped: list[str] = field(default_factory=list)
+    stopped: bool = False
 
 
 #: not about one file: the next PSD would fail the same way
@@ -120,10 +123,10 @@ def _run_postprocess(
     state: PostState, processed_dir: str, source_dir: str, fit_name: str, delete_originals: bool = False
 ) -> None:
     compose_psd, overlay_fit, ImgColor, ImgFormat, read = _pepeline()
-    processed = _collect_stems(processed_dir)
+    processed = _collect_stems(processed_dir, state)
     if not processed:
         return
-    pairs = pair_stems(processed, _collect_stems(source_dir))
+    pairs = pair_stems(processed, _collect_stems(source_dir, state))
     state.total = len(pairs)
     if not pairs:
         return
@@ -135,6 +138,8 @@ def _run_postprocess(
     fit_by_name = {name.lower(): member for name, member in vars(overlay_fit).items() if not name.startswith("_")}
     fit = fit_by_name.get(str(fit_name).lower(), overlay_fit.Original)
     for stem, processed_path, original_path in pairs:
+        if state.stopped:
+            return
         psd_path = os.path.join(psd_dir, f"{stem}.psd")
         try:
             background = read(processed_path, ImgColor.RGB, ImgFormat.U8)
@@ -193,11 +198,11 @@ async def run_postprocess(
     )
     while not task.done():
         await tracker.update(done=state.done, total=state.total)
-        if cancel_event.is_set():
-            abandon(task)
-            return False
+        state.stopped = cancel_event.is_set()
         await asyncio.sleep(0.2)
     await task
+    if state.stopped:
+        return False
     await tracker.update(done=max(state.done, 0), total=max(state.total, 0), force=True)
     problem = _psd_problem(state, processed_dir, source_dir)
     if problem is not None:

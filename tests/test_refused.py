@@ -13,15 +13,22 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable
+from copy import deepcopy
 from itertools import groupby
 from typing import Any
+from unittest import mock
+
+import pepeline
+from reline.nodes import LevelNode
 
 from _harness import Checks, finish, no_access
 
 from reline_ws import patches
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs
+from reline_ws.preprocess import archives
 from reline_ws.session import Connection
 from test_errors import make_image, reader, run, upscale, writer
 from test_preprocess import make_zip
@@ -344,6 +351,50 @@ async def check_stop(checks: Checks, tmp: str) -> None:
     checks.eq("a stop while images are looked for", (done["cancelled"], tree(root)), (True, before))
 
 
+def check_stop_at_work(checks: Checks, tmp: str) -> None:
+    """No file changes after the answer. `asyncio.run` waits for the threads a run has left."""
+    raws = ["raws/a.png", "raws/b.png", "raws/c.png"]
+    packed = ["raws/ch1.zip", "raws/ch2.zip"]
+    chain = [reader("raws"), {"type": "level", "options": {}}, writer("out")]
+    options = {"path": "out", "source_path": "raws", "delete_originals": True}
+    layered = {"nodes": chain, "postprocess": [{"type": "psd_postprocess", "options": options}]}
+    unpacked = {"nodes": [everything("raws"), writer("out")], "preprocess": [unarchive("raws")]}
+    for number, (name, owner, work, call, before, config, left) in enumerate((
+        ("while the folder is emptied", os, "remove", 2, ["raws/a.png", "out/ch/a.png", "out/ch/b.png", "out/ch/c.png"], {"nodes": chain, "preprocess": clean("out")}, {"raws": 1, "out/ch": 1}),
+        ("on the last page", LevelNode, "single_process", 3, raws, {"nodes": chain}, {"raws": 3, "out": 2}),
+        ("among the PSDs", pepeline, "compose_psd", 2, raws, layered, {"raws": 3, "out": 1, "out/psd": 2}),
+        ("when all the archives are out", archives, "find_archives", 4, packed, unpacked, {"raws": 2}),
+        ("when their folders get the names", os, "replace", 1, packed, unpacked, {"raws/ch1": 1, "raws/ch2": 1}),
+    )):
+        root = os.path.join(tmp, f"work{number}")
+        for path in before:
+            if path.endswith(".zip"):
+                pack(os.path.join(root, path), "a.png")
+            else:
+                make_image(os.path.join(root, path))
+        conn = Connection(FakeSocket(), BusyGate())
+        go_on = getattr(owner, work)
+        calls: list[Any] = []
+
+        def stop(*args: Any, **more: Any) -> Any:
+            calls.append(args)
+            if len(calls) == call and (current := conn.registry.current()) is not None:
+                current.cancel_event.set()
+                time.sleep(0.5)
+            return go_on(*args, **more)
+
+        def files() -> dict[str, int]:
+            """Those of the user: an unpacker goes on for a while in its own folder."""
+            return {os.path.relpath(folder, root): len(names) for folder, _, names in os.walk(root) if names and ".reline.part" not in folder}
+
+        async def answer() -> tuple[bool, dict[str, int]]:
+            return (await start(conn, deepcopy(config), root))["cancelled"], files()
+
+        with mock.patch.object(owner, work, stop):
+            checks.eq(f"a stop {name}", asyncio.run(answer()), (True, left))
+        checks.eq("…and nothing changes after the answer", files(), left)
+
+
 def main() -> int:
     checks = Checks("refused")
     print("refused:", flush=True)
@@ -363,6 +414,7 @@ def main() -> int:
         asyncio.run(check_lost_drive(checks, tmp))
         asyncio.run(check_presets(checks, tmp))
         asyncio.run(check_stop(checks, tmp))
+        check_stop_at_work(checks, tmp)
     finally:
         log.setLevel(level)
         shutil.rmtree(tmp, ignore_errors=True)

@@ -168,6 +168,7 @@ def dearchive(
     on_step: StepCallback | None = None,
     outputs: Collection[str] = (),
     on_warning: Callable[[RunError], None] | None = None,
+    before_moving: Callable[[], None] | None = None,
 ) -> None:
     """Unpack every archive in `folder`, those inside other archives too, then delete them.
 
@@ -210,6 +211,8 @@ def dearchive(
                     on_step(os.path.basename(archive), True)
                 dearchive(staging, on_step, (), on_warning)
                 unpacked[archive] = stamp
+        if before_moving is not None:
+            before_moving()
         for archive in unpacked:
             os.replace(archive + STAGING, folders[archive])
             try:

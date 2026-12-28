@@ -922,7 +922,8 @@ class PipelineWs:
                 )
             else:
                 await tracker.update(done=position, total=total)
-        return True
+        # the last page may have been dropped halfway
+        return not cancel_event.is_set()
 
 
 def pictures(files: list[str]) -> list[str]:

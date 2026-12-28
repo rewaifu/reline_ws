@@ -36,7 +36,7 @@ from reline_ws import patches
 from reline_ws.errors import MAX_DETAIL, MAX_SKIPPED, Code, RunError, explain, in_worker, located
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs, PlanStep, check_device, holds, images_skipped, sources_of
-from reline_ws.preprocess import run_preprocessors
+from reline_ws.preprocess import StepState, _run_download, run_preprocessors
 from reline_ws.preprocess.archives import extract
 from reline_ws.preprocess.models import install_model
 from reline_ws.progress import ProgressTracker, preprocess_windows
@@ -427,6 +427,8 @@ def check_downloads(checks: Checks, tmp: str) -> None:
         checks.fails("…nor is something that is no archive either", "download_not_model", install_model, models, "x", f"{host}/x.bin")
         checks.eq("…and neither is installed", os.listdir(models), [])
 
+        fine = {"name": "fine", "url": f"{host}/fine.pth?download=true"}
+        checks.fails("a stopped download ends", "internal", _run_download, StepState(stopped=True), models, [], fine)
         path = install_model(models, "fine", f"{host}/fine.pth?download=true")
         checks.eq("a query is not part of the file name", (os.path.basename(path), os.listdir(models)), ("fine.pth", ["fine.pth"]))
         checks.eq("…and the file is whole", os.path.getsize(path), 7000)

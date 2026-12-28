@@ -13,12 +13,13 @@ import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
 from _harness import Checks, finish
 
-from reline_ws.preprocess import StepState, _run_unarchive, archives, run_preprocessors
+from reline_ws.preprocess import _UNPACKING, StepState, _run_cleandir, _run_unarchive, archives, run_preprocessors
 from reline_ws.preprocess.archives import choose_folders, dearchive, find_archives
 from reline_ws.preprocess.models import find_installed, install_model, rewrite_upscale_models
 from reline_ws.progress import ProgressTracker, preprocess_windows
@@ -232,6 +233,9 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
         for start in starts:
             start.join()
     checks.eq("a start waits for the unpacking that a stopped run goes on with", (seen, files_in(root)), ([1], ["raws/a/1.png", "raws/a/2.png"]))
+    with ThreadPoolExecutor() as pool, _UNPACKING:
+        waiting = pool.submit(_run_unarchive, StepState(stopped=True), os.path.join(root, "raws"))
+        checks.eq("…until it is stopped too", type(waiting.exception(timeout=5)), InterruptedError)
 
 
 def main() -> int:
@@ -310,6 +314,16 @@ def main() -> int:
         checks.true("nested archive unpacked in place", os.path.isfile(os.path.join(room, "pack", "data", "inner", "img.png")))
 
         check_unarchive(checks, tmp)
+
+        # -- cleaning --------------------------------------------------
+        lay_out(tmp, {"old/a.png": b"old", "old/ch1/a.png": b"old", "mine/a.png": b"mine"})
+        os.symlink(os.path.join(tmp, "mine"), os.path.join(tmp, "old", "ch1", "link"))
+        state = StepState()
+        listdir = os.listdir
+        with mock.patch.object(os, "listdir", lambda folder: [*listdir(folder), "._a.png"]):
+            _run_cleandir(state, os.path.join(tmp, "old"))
+        checks.eq("a file that goes away by itself is not one that cannot be deleted", (os.listdir(os.path.join(tmp, "old")), state.warnings), ([], []))
+        checks.eq("…and the folder behind a link stays as it is", os.listdir(os.path.join(tmp, "mine")), ["a.png"])
 
         # -- orchestration + progress ----------------------------------
         base = os.path.join(tmp, "base")

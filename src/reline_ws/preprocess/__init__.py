@@ -13,8 +13,9 @@ Three kinds, all real (WS_API.md, «Препроцессоры»):
 
 Both are blocking file work, so each item runs in a worker thread while the
 event loop polls a small shared state for progress and cancellation. The
-thread cannot be killed; a cancelled step therefore stops being reported and
-the run ends, while the worker finishes what it was doing in the background.
+thread cannot be killed. One that changes the files of the user ends at the next
+file, and the cancelled run waits for that; a download ends at its next chunk, an
+unpacker finishes in the background, in a temporary folder.
 """
 
 from __future__ import annotations
@@ -22,8 +23,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Collection
 
@@ -53,6 +54,12 @@ class StepState:
     #: what the user should hear about, the loop passes it on
     warnings: list[RunError] = field(default_factory=list)
     stopped: bool = False
+    #: from here on the worker changes the files of the user, a stop waits for its end
+    changes_files: bool = False
+
+    def check_stop(self) -> None:
+        if self.stopped:
+            raise InterruptedError("the run was stopped")
 
 
 def _stage_of(item: dict[str, Any]) -> tuple[Stage, str]:
@@ -75,6 +82,7 @@ def _run_download(state: StepState, models_dir: str, nodes: list[dict], options:
     state.label = name
 
     def on_bytes(done: int, total: int) -> None:
+        state.check_stop()
         # bytes only: the tracker turns them into percent and speed itself
         state.bytes_done = done
         state.bytes_total = total
@@ -90,21 +98,41 @@ _UNPACKING = threading.Lock()
 
 def _run_unarchive(state: StepState, folder: str, outputs: Collection[str] = ()) -> None:
     def on_archive(name: str, finished: bool) -> None:
-        if state.stopped:
-            raise InterruptedError("the run was stopped")
+        state.check_stop()
         # the name labels the unpack while it runs; the counter only moves once
         # the archive is actually out (see `StepCallback`)
         state.label = name
         if finished:
             state.done += 1
 
-    with _UNPACKING:
+    def before_moving() -> None:
+        state.changes_files = True
+        state.check_stop()
+
+    while not _UNPACKING.acquire(timeout=POLL_S):
+        state.check_stop()
+    try:
         to_come = any(holds(folder, output) or holds(output, folder) for output in outputs)
         check_source(folder, folder=True, to_come=to_come)
         state.total = len(find_archives(folder, outputs))
-        dearchive(folder, on_archive, outputs, state.warnings.append)
+        dearchive(folder, on_archive, outputs, state.warnings.append, before_moving)
         # nested archives can push the total up while we unpack
         state.total = max(state.total, state.done)
+    finally:
+        _UNPACKING.release()
+
+
+def _remove(path: str, state: StepState) -> None:
+    """`shutil.rmtree` that a stop ends at the next file."""
+    state.check_stop()
+    # on an exFAT disk macOS deletes `._a.png` along with `a.png`
+    with suppress(FileNotFoundError):
+        if os.path.isdir(path) and not os.path.islink(path) and not os.path.isjunction(path):
+            for entry in os.listdir(path):
+                _remove(os.path.join(path, entry), state)
+            os.rmdir(path)
+        else:
+            os.remove(path)
 
 
 def _run_cleandir(state: StepState, target: str) -> None:
@@ -119,13 +147,13 @@ def _run_cleandir(state: StepState, target: str) -> None:
         state.done = 1
         return
     left = 0
+    state.changes_files = True
     for entry in os.listdir(target):
         path = os.path.join(target, entry)
         try:
-            if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
+            _remove(path, state)
+        except InterruptedError:
+            break
         except OSError as exc:
             logger.warning("cleandir: cannot remove %s: %s", path, exc)
             left += 1
@@ -211,13 +239,15 @@ async def _run_step(
             bytes_total=state.bytes_total,
         )
         await warn()
-        if cancel_event.is_set():
-            logger.info("preprocess cancelled while %s was running", label)
-            state.stopped = True
-            abandon(task)
-            return False
+        state.stopped = cancel_event.is_set()
+        if state.stopped and not state.changes_files:
+            break
         await asyncio.sleep(POLL_S)
     await warn()
+    if state.stopped:
+        logger.info("preprocess cancelled while %s was running", label)
+        abandon(task)
+        return False
     await task
     # closing frame of the step: forced, because a step faster than the
     # throttle interval would otherwise never report what it did

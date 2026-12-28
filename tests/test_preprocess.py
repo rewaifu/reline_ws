@@ -347,6 +347,7 @@ def main() -> int:
 
         checks.true("preprocessors finish", asyncio.run(run()))
         checks.eq("both stages are reported", sorted(set(recorder.stages)), ["download", "unarchive"])
+        checks.eq("…each with its preprocessor", list(dict.fromkeys(frame.get("node") for frame in recorder.frames)), ["download", "unarchive"])
         checks.eq("the bar ends full when the preprocessors are through", tracker.percent, 100.0)
         download_frames = [frame for frame in recorder.frames if frame["stage"] == "download"]
         checks.true("download reports bytes", any(frame.get("bytes_done", 0) > 0 for frame in download_frames))

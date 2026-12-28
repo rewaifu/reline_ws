@@ -228,7 +228,8 @@ async def _run_step(
             problem.at = at
             await tracker.warn(problem)
 
-    await tracker.open_stage(stage, window, label=label)
+    # `node` tells emptying from unpacking: older editors would not know a new stage
+    await tracker.open_stage(stage, window, label=label, node=at["node"])
     task = asyncio.create_task(in_worker(worker, state, path=path, **at))
     while not task.done():
         await tracker.update(

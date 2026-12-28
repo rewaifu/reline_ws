@@ -31,6 +31,8 @@ T = TypeVar("T")
 MAX_DETAIL = 8000
 #: how many file names an error or a warning lists; `count` carries the rest
 MAX_NAMES = 5
+#: the same for `images_skipped`: each name there is a page to replace
+MAX_SKIPPED = 1000
 
 
 class Code(str, Enum):

@@ -49,7 +49,7 @@ from reline.static import Node
 from resselt.registry import ArchitectureNotFound
 
 from .environment import cuda_available
-from .errors import MAX_NAMES, Code, RunError, in_worker, located, raised_in, reason_of
+from .errors import MAX_NAMES, MAX_SKIPPED, Code, RunError, in_worker, located, raised_in, reason_of
 from .patches import TILE_OVERLAP, unreadable_files
 from .progress import ProgressTracker, Stage, Window
 from .postprocess import IMAGE_EXTENSIONS, natural_key, run_postprocess
@@ -907,8 +907,14 @@ class PipelineWs:
 
 def pictures(files: list[str]) -> list[str]:
     """The files a person would call pictures, in the order a person expects. A
-    skipped `.heic` is a page gone missing; a skipped `Thumbs.db` is nothing to report."""
-    found = [name for name in files if os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS]
+    skipped `.heic` is a page gone missing; a skipped `Thumbs.db` is nothing to report,
+    nor is `._001.png`, which macOS keeps next to `001.png` on a disk of another system."""
+    found = [
+        name
+        for name in files
+        if os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS
+        and not os.path.basename(name).startswith("._")
+    ]
     return sorted(found, key=natural_key)
 
 
@@ -939,7 +945,7 @@ def images_skipped(step: PlanStep, lost: list[str], total: int) -> RunError:
         f"{len(lost)} of {total} files could not be read and were skipped",
         path=step.path,
         count=len(lost),
-        names=lost[:MAX_NAMES],
+        names=lost[:MAX_SKIPPED],
     )
     error.at = step.at
     return error

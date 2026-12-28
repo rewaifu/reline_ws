@@ -33,9 +33,9 @@ from _harness import Checks, finish, no_access
 from resr.tiling import ExactTileSize, MaxTileSize, NoTiling, process_tiles
 
 from reline_ws import patches
-from reline_ws.errors import MAX_DETAIL, Code, RunError, explain, in_worker, located
+from reline_ws.errors import MAX_DETAIL, MAX_SKIPPED, Code, RunError, explain, in_worker, located
 from reline_ws.gate import BusyGate
-from reline_ws.pipeline import PipelineWs, check_device, holds, sources_of
+from reline_ws.pipeline import PipelineWs, PlanStep, check_device, holds, images_skipped, sources_of
 from reline_ws.preprocess import run_preprocessors
 from reline_ws.preprocess.archives import extract
 from reline_ws.preprocess.models import install_model
@@ -262,6 +262,28 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     done = await run({"nodes": [reader(broken), writer(target)]})
     checks.eq("some broken pictures: the run finishes", (done["ok"], done["error"]), (True, None))
     checks.eq("…and tells which pages are missing", [(item["code"], item["params"]["count"], item["params"]["names"]) for item in done["warnings"]], [("images_skipped", 2, ["p1.png", "p2.jpg"])])
+
+    many = os.path.join(tmp, "many")
+    make_image(os.path.join(many, "good.png"))
+    os.makedirs(os.path.join(many, "ch1"))
+    lost = [os.path.join("ch1", f"{number}.heic") for number in range(1, 9)]
+    for name in (*lost, "._good.png", os.path.join("ch1", "._1.heic")):
+        with open(os.path.join(many, name), "wb") as handle:
+            handle.write(b"not a picture")
+    recursive = {"type": "folder_reader", "options": {"path": many, "recursive": True, "mode": "rgb"}}
+    done = await run({"nodes": [recursive, writer(os.path.join(tmp, "many_out"))]})
+    params = done["warnings"][0]["params"]
+    checks.eq("every missing page is named, the twins macOS makes are not pages", (params["count"], params["names"]), (8, lost))
+    twins = os.path.join(tmp, "twins")
+    os.makedirs(twins)
+    with open(os.path.join(twins, "._1.png"), "wb") as handle:
+        handle.write(b"not a picture")
+    done = await run({"nodes": [reader(twins), writer(target)]})
+    checks.eq("a folder of such twins has no pictures", code_of({"d": done}), "no_images")
+    step = PlanStep("folder_reader", "Folder Reader", None)
+    params = images_skipped(step, [f"{number}.png" for number in range(3000)], 3000).params
+    checks.eq("a folder of thousands is named in part and counted in full", (len(params["names"]), params["count"]), (MAX_SKIPPED, 3000))
+
     done = await run({"nodes": [reader(source), writer(os.path.join(tmp, "clean"))]})
     checks.eq("a clean run has nothing to add", "warnings" in done, False)
 

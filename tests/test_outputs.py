@@ -263,6 +263,7 @@ async def check_helpers(checks: Checks, tmp: str) -> None:
     root = os.path.join(tmp, "helpers")
     make_image(os.path.join(root, "raws", "a.png"))
     config = {"nodes": [reader("raws"), writer("raws/output")], "postprocess": psd("raws/output", "raws")}
+    done: dict[str, Any] = {}
     for _ in range(2):
         done = await run(config, root=root)
     checks.eq("the PSDs go along with the result", (done["ok"], pages(root)["raws/output_1/psd"]), (True, "a.psd"))

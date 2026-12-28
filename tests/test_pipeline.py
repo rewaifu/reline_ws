@@ -7,12 +7,13 @@ import os
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, cast
 
 from _harness import Checks, finish
 
 from reline_ws.pipeline import PipelineWs, PlanStep, label_of, resolve_path, split_config
 from reline_ws.pipeline import _run_chain
+from reline.static import Node
 
 
 class FakeNode:
@@ -31,7 +32,7 @@ class FakeNode:
 def fake_steps(costs: list[float]) -> tuple[list[PlanStep], list[FakeNode]]:
     nodes = [FakeNode(cost) for cost in costs]
     steps = [
-        PlanStep(type=f"fake_{index}", label=f"Fake {index}", node=node)
+        PlanStep(type=f"fake_{index}", label=f"Fake {index}", node=cast(Node, node))
         for index, node in enumerate(nodes)
     ]
     return steps, nodes
@@ -133,6 +134,7 @@ def main() -> int:
     cancel = asyncio.Event()
     hot = _run_chain(steps, object(), timings, cancel)
     checks.eq("every node saw the image", [node.calls for node in nodes], [1, 1, 1])
+    assert hot is not None
     checks.eq("the slowest node is reported", hot.label, "Fake 1")
     checks.true("timings are measured", all(timing > 0 for timing in timings))
 

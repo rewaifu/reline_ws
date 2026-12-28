@@ -210,7 +210,7 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.eq("a run is accepted", accepted["m"], "accepted")
     run_id = accepted["d"].get("run_id")
     checks.true("…with a run_id", isinstance(run_id, str) and bool(run_id))
-    checks.eq("…and the registry holds it", conn.registry.current() is not None and conn.registry.current().run_id, run_id)
+    checks.eq("…and the registry holds it", (current := conn.registry.current()) is not None and current.run_id, run_id)
 
     await conn.dispatch({"m": "start", "id": 19, "d": {"pipeline": QUICK}})
     checks.eq("start while owning a run is refused", code_of(socket.last), "already_running")
@@ -527,7 +527,7 @@ def main() -> int:
         asyncio.run(scenario(checks, tmp))
         asyncio.run(repeated_start(checks, tmp))
 
-        checks.raises("a non-map frame is a FrameError", FrameError, unpack, pack([1, 2, 3]))
+        checks.raises("a non-map frame is a FrameError", FrameError, unpack, pack([1, 2, 3]))  # pyright: ignore[reportArgumentType]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return finish(checks)

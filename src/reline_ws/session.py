@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Generic, Protocol, TypeVar
 
 from .errors import Code, RunError, explain
 from .gate import BusyGate
@@ -43,9 +43,6 @@ from .protocol import (
 from .pipeline import resolve_path
 from .runs import RunRegistry
 
-if TYPE_CHECKING:
-    from fastapi import WebSocket
-
 logger = logging.getLogger("uvicorn.error")
 
 Handler = Callable[["Connection", int, dict[str, Any]], Awaitable[None]]
@@ -66,10 +63,21 @@ ROUTES: dict[str, Handler] = {
 }
 
 
-class Connection:
+class Socket(Protocol):
+    """What a connection needs of a `WebSocket`."""
+
+    async def send_bytes(self, data: bytes, /) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+S = TypeVar("S", bound=Socket)
+
+
+class Connection(Generic[S]):
     def __init__(
         self,
-        ws: "WebSocket",
+        ws: S,
         gate: BusyGate,
         *,
         root: str | None = None,

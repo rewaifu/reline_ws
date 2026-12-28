@@ -334,7 +334,7 @@ def sources_of(nodes: list[dict], postprocess: list[dict]) -> list[str]:
     for item in postprocess:
         options = item.get("options")
         source = options.get("source_path") if isinstance(options, dict) else None
-        if not isinstance(source, str):
+        if not isinstance(options, dict) or not isinstance(source, str):
             continue
         others = [folder for folder in written if folder != options.get("path")]
         if not any(holds(folder, source) for folder in others):
@@ -409,9 +409,11 @@ def check_input(nodes: list[dict], cleaned: list[str], cancel_event: asyncio.Eve
 
     empty: list[RunError] = []
     for step in steps:
-        if not step.is_reader:
+        if not isinstance(step.node, READER_NODES):
             continue
         with located(fallback=Code.IMAGES_UNREADABLE, path=step.path, **step.at):
+            if step.path is None:
+                raise TypeError("path must be a string")
             to_come = doomed(step.path) or not os.path.exists(step.path)
             images = [] if to_come else step.node.single_process(None)
             if isinstance(images, ImageIterator):
@@ -450,7 +452,7 @@ def check_postprocess(postprocess: list[dict], nodes: list[dict]) -> None:
     for position, item in enumerate(postprocess):
         options = item.get("options")
         source = options.get("source_path") if isinstance(options, dict) else None
-        if isinstance(source, str) and source:
+        if isinstance(options, dict) and isinstance(source, str) and source:
             # a source around its own output would come along with it, but empty
             chains = [
                 (reader, writer)
@@ -578,7 +580,7 @@ def build_node(item: dict) -> Node:
             return FolderReader(options, item.get("results", ()), item.get("brought", ()))
         if item["type"] == "folder_writer":
             return FolderWriter(FolderWriterOptions(**item["options"]))
-        return Pipeline.from_json([item]).nodes[0]
+        return Pipeline.from_json([item]).nodes[0]  # pyright: ignore[reportArgumentType]
     except Exception as exc:
         # a file that cannot be opened and a lack of memory name themselves
         if isinstance(exc, (OSError, MemoryError)) or not raised_in(exc, "resselt"):
@@ -822,7 +824,7 @@ class PipelineWs:
                 return False
             step = self.steps[index]
 
-            if not step.is_reader:
+            if not isinstance(step.node, READER_NODES):
                 index += 1
                 continue
 

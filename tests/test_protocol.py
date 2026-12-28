@@ -47,7 +47,7 @@ def main() -> int:
     checks.eq("bytes travel as msgpack bin", (type(blob), blob), (bytes, b"\x00\x01\xff"))
     checks.eq("floats survive", unpack(pack({"d": {"eta": 12.5}}))["d"]["eta"], 12.5)
     checks.eq("nothing is stringified", unpack(pack({"d": {"done": 42}}))["d"]["done"], 42)
-    checks.raises("a list is not an envelope", FrameError, unpack, pack([1, 2, 3]))
+    checks.raises("a list is not an envelope", FrameError, unpack, pack([1, 2, 3]))  # pyright: ignore[reportArgumentType]
     checks.raises("junk is not an envelope", FrameError, unpack, b"\xc1")
 
     # -- payloads ------------------------------------------------------

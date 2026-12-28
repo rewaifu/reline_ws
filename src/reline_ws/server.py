@@ -166,7 +166,7 @@ def create_app(
             "models": default_models,
             "model_db": catalog.describe(),
             "presets": default_presets,
-            "run_id": registry.current().run_id if registry.current() is not None else None,
+            "run_id": current.run_id if (current := registry.current()) is not None else None,
             "env": await asyncio.to_thread(environment),
         }
 

@@ -9,7 +9,7 @@ over the wire natively, nothing is pre-serialized to a JSON string.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import msgpack
 
@@ -53,7 +53,7 @@ def pack(message: dict[str, Any]) -> bytes:
     File names come from the disk, and on Linux one that is not UTF-8 (an archive
     packed on a Japanese Windows) reaches Python with surrogates in it. A `?` in
     a name is better than a frame that cannot be sent at all."""
-    return msgpack.packb(message, use_bin_type=True, unicode_errors="replace")
+    return cast(bytes, msgpack.packb(message, use_bin_type=True, unicode_errors="replace"))
 
 
 def unpack(frame: bytes) -> dict[str, Any]:

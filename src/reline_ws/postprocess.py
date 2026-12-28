@@ -37,10 +37,10 @@ def _pepeline() -> Any:
     import pepeline
 
     try:
-        compose = pepeline.compose_psd
-        overlay_fit = pepeline.OverlayFit
+        compose = pepeline.compose_psd  # pyright: ignore[reportAttributeAccessIssue]
+        overlay_fit = pepeline.OverlayFit  # pyright: ignore[reportAttributeAccessIssue]
     except AttributeError:
-        from pepeline import pepeline as native
+        from pepeline import pepeline as native  # pyright: ignore[reportAttributeAccessIssue]
 
         compose = native.compose_psd
         overlay_fit = native.OverlayFit

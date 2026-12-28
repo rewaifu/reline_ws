@@ -280,7 +280,7 @@ async def check_runs(checks: Checks, tmp: str) -> None:
         handle.write(b"not a picture")
     done = await run({"nodes": [reader(twins), writer(target)]})
     checks.eq("a folder of such twins has no pictures", code_of({"d": done}), "no_images")
-    step = PlanStep("folder_reader", "Folder Reader", None)
+    step = PlanStep("folder_reader", "Folder Reader", None)  # pyright: ignore[reportArgumentType]
     params = images_skipped(step, [f"{number}.png" for number in range(3000)], 3000).params
     checks.eq("a folder of thousands is named in part and counted in full", (len(params["names"]), params["count"]), (MAX_SKIPPED, 3000))
 
@@ -397,7 +397,7 @@ class Shelf(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *_args: Any) -> None:
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
 

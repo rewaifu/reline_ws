@@ -45,7 +45,7 @@ from reline.nodes import (
 )
 from reline.nodes.folder_reader.node import ImageIterator
 from reline.pipeline import Pipeline
-from reline.static import Node
+from reline.static import ImageFile, Node
 from resselt.registry import ArchitectureNotFound
 
 from .environment import cuda_available
@@ -526,6 +526,10 @@ def check_tile(options: dict[str, Any]) -> None:
         raise RunError(Code.BAD_OPTIONS, reason, reason=reason)
 
 
+#: how the system names its own folders on a disk: they may be closed to everybody
+SYSTEM_FOLDERS = (".", "lost+found", "System Volume Information", "$RECYCLE.BIN")
+
+
 class FolderReader(FolderReaderNode):
     """Walks past the folders its own config writes to, see `place_outputs`."""
 
@@ -545,6 +549,10 @@ class FolderReader(FolderReaderNode):
         if dir_path != self.dir_path and is_result(dir_path, self.results):
             if not any(same_path(dir_path, path) for path in self.brought):
                 return []
+        if not os.path.basename(dir_path).startswith(SYSTEM_FOLDERS):
+            # upstream only logs a folder it cannot list, and its pages would be missing
+            with located():
+                os.listdir(dir_path)
         return super()._scandir(dir_path)
 
 
@@ -552,10 +560,15 @@ class FolderWriter(FolderWriterNode):
     """Upstream makes the folder right in the constructor, so a refused run left it
     behind: `MyDrive/raws/output` in a Colab where the Drive has yet to be mounted, or
     `raws` itself, which then passed for a folder without images. Here the folder is up
-    to `make_folders`."""
+    to `make_folders`. Nor is it made again in the middle of a run: it went away with its
+    disk, and the other half of the book would land elsewhere."""
 
     def __init__(self, options: FolderWriterOptions) -> None:
         super(FolderWriterNode, self).__init__(options)
+
+    def single_process(self, file: ImageFile) -> None:
+        os.stat(self.options.path)
+        super().single_process(file)
 
 
 def make_folders(steps: list[PlanStep]) -> None:

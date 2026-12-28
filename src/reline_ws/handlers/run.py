@@ -40,6 +40,7 @@ from ..pipeline import (
     check_folders,
     check_input,
     check_readers,
+    make_folders,
     place_outputs,
     sources_of,
 )
@@ -328,6 +329,7 @@ async def _work(
     if cleaned:
         if not await run_kinds("cleandir"):
             return False
+        await in_worker(make_folders, pipeline.steps)
         await tracker.begin_phase(Phase.PROCESS)
     read_window, image_window = pipeline_windows()
     if not await pipeline.run(tracker, record.cancel_event, read_window, image_window):

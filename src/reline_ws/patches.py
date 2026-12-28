@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import os
 
-from pepeline import ImgFormat, read
+from pepeline import ImgFormat, buff_read
 from reline.nodes.folder_reader.node import ImageIterator
 from reline.static import ImageFile
 from resr.tiling import MaxTileSize
@@ -50,16 +50,16 @@ def _next_skipping_broken(self: ImageIterator) -> ImageFile | None:
     basename, _ = os.path.splitext(os.path.basename(file_path))
     self.current += 1
     try:
-        data = read(file_path, self.mode, ImgFormat.F32)
-    except Exception as exc:
-        # `read` never says why, the system does. A disk that went away fails every
-        # next file the same way: a run that "skipped" half a book over it must not
-        # finish as if those pages were broken
-        try:
-            open(file_path, "rb").close()
-        except OSError as refusal:
-            if explain(refusal).code is Code.STORAGE_LOST:
+        # not `read`: it maps the file, and a disk that goes away then kills the whole process
+        with open(file_path, "rb") as file:
+            data = buff_read(file.read(), self.mode, ImgFormat.F32)
+    except BaseException as exc:
+        # A disk or a folder that went away fails every next file the same way: a run that
+        # "skipped" half a book over it must not finish as if those pages were broken
+        if isinstance(exc, OSError):
+            if explain(exc).code is Code.STORAGE_LOST:
                 raise
+            os.stat(os.path.dirname(file_path))
         name = os.path.relpath(file_path, self.dir_path)
         logger.warning("%s skipped, not readable as an image: %s", name, exc)
         self.__dict__.setdefault(_UNREADABLE, []).append(name)

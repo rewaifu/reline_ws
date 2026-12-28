@@ -181,6 +181,7 @@ _BY_ERRNO = {
     errno.EIO: Code.STORAGE_LOST,
     errno.ENODEV: Code.STORAGE_LOST,
     errno.ENOTCONN: Code.STORAGE_LOST,
+    errno.ECONNABORTED: Code.STORAGE_LOST,
     errno.ETIMEDOUT: Code.STORAGE_LOST,
     getattr(errno, "ESTALE", errno.EIO): Code.STORAGE_LOST,
 }

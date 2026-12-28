@@ -24,12 +24,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pepeline
 import torch
 
 from _harness import Checks, finish, no_access
+from reline.nodes.folder_writer import node as folder_writer
 from resr.tiling import ExactTileSize, MaxTileSize, NoTiling, process_tiles
 
 from reline_ws import patches
@@ -103,6 +105,7 @@ def check_names(checks: Checks) -> None:
         ("errno: missing", FileNotFoundError(errno.ENOENT, "No such file"), "path_not_found"),
         ("errno: file for a folder", NotADirectoryError(errno.ENOTDIR, "Not a directory"), "path_conflict"),
         ("errno: Google Drive fell off", OSError(errno.ENOTCONN, "Transport endpoint is not connected"), "storage_lost"),
+        ("errno: …in the middle of a read", OSError(errno.ECONNABORTED, "Software caused connection abort"), "storage_lost"),
         ("errno: a disk that stopped answering", OSError(errno.EIO, "Input/output error"), "storage_lost"),
         ("errno: one nobody mapped", OSError(errno.EMFILE, "Too many open files"), "internal"),
         ("rust: a disk that stopped answering", PanicException('Failed to save image: RGBSaveError("IoError(Os { code: 5, kind: Uncategorized, message: \\"Input/output error\\" })")'), "storage_lost"),
@@ -293,7 +296,7 @@ async def check_runs(checks: Checks, tmp: str) -> None:
 
     patches.open = fallen_off  # type: ignore[attr-defined]
     try:
-        done = await run({"nodes": [reader(broken), writer(target)]})
+        done = await run({"nodes": [reader(source), writer(target)]})
     finally:
         del patches.open  # type: ignore[attr-defined]
     checks.eq("pages lost with the disk are not `broken pictures`", (done["ok"], code_of({"d": done}), done["failure"]["at"]["node"]), (False, "storage_lost", "folder_reader"))
@@ -301,6 +304,39 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     single = {"type": "file_reader", "options": {"path": os.path.join(broken, "p1.png"), "mode": "rgb"}}
     done = await run({"nodes": [single, writer(target)]})
     checks.eq("a single broken file is about the file", (code_of({"d": done}), done["failure"]["params"]["path"]), ("images_unreadable", os.path.join(broken, "p1.png")))
+
+
+async def check_lost_folders(checks: Checks, tmp: str) -> None:
+    raws, scans, more, last = (os.path.join(tmp, name) for name in ("raws", "scans", "more", "last"))
+    for name in ("a", "b", "c"):
+        make_image(os.path.join(raws, f"{name}.png"))
+        make_image(os.path.join(more, f"{name}.png"))
+    nodes = [reader(raws), writer(scans), reader(more), writer(last)]
+    for index, folder in ((1, scans), (0, raws), (2, more), (3, last)):
+
+        def save_and_lose(data: Any, path: str) -> None:
+            pepeline.save(data, path)
+            if os.path.exists(folder):
+                os.rename(folder, f"{folder}_away")
+
+        with mock.patch.object(folder_writer, "save", save_and_lose):
+            done = await run({"nodes": nodes})
+        checks.eq(f"a folder that goes away after the first page is named: nodes[{index}]", (code_of({"d": done}), done["failure"]["params"], done["failure"]["at"]["index"]), ("path_not_found", {"path": folder}, index))
+        os.rename(f"{folder}_away", folder)
+
+    everything = reader(raws)
+    everything["options"]["recursive"] = True
+    torn = OSError(errno.EIO, os.strerror(errno.EIO), raws)
+    with mock.patch.object(os, "listdir", side_effect=torn):
+        done = await run({"nodes": [everything, writer(scans)]})
+    checks.eq("a folder that opens but cannot be listed is not an empty one", code_of({"d": done}), "storage_lost")
+    for name, code in ((".Trashes", None), ("lost+found", None), ("ch2", "no_permission")):
+        closed = os.path.join(raws, name)
+        os.makedirs(closed, mode=0o300)
+        done = await run({"nodes": [everything, writer(scans)]})
+        if not os.access(closed, os.R_OK):
+            checks.eq(f"a closed folder among the images: {name}", code_of({"d": done}), code)
+        os.chmod(closed, 0o755)
 
 
 async def check_psd(checks: Checks, tmp: str) -> None:
@@ -594,6 +630,7 @@ def main() -> int:
         asyncio.run(check_worker(checks))
         check_video_memory(checks)
         asyncio.run(check_runs(checks, tmp))
+        asyncio.run(check_lost_folders(checks, tmp))
         asyncio.run(check_psd(checks, tmp))
         check_models(checks, tmp)
         check_downloads(checks, tmp)

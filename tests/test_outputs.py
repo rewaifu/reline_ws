@@ -53,12 +53,6 @@ TWICE: list[tuple[str, list[str], list[Config], dict[str, str]]] = [
         {"raws/output": "a", "raws/output_1": "a b"},
     ),
     (
-        "the images themselves are not written over",
-        ["raws"],
-        [everything("raws"), writer("raws")],
-        {"raws": "a b", "raws_1": "a", "raws_2": "a b"},
-    ),
-    (
         "a folder that only looks like a result is read",
         ["raws/output_old", "raws/output2", "raws/output_01", "raws/my_output_1", "raws/ch/output"],
         [everything("raws"), writer("raws/output")],
@@ -133,15 +127,15 @@ TWICE: list[tuple[str, list[str], list[Config], dict[str, str]]] = [
     ),
     (
         "a chain that reads a folder before another one writes there gets the old pages",
-        ["raws", "out"],
-        [reader("out"), writer("copy"), reader("raws"), writer("out")],
-        {"out": "a b", "copy": "a", "copy_1": "a b", "out_1": "a", "out_2": "a b"},
+        ["raws", "out/x"],
+        [reader("out/x"), writer("copy"), reader("raws"), writer("out")],
+        {"copy": "a", "copy_1": "a b", "out_1": "a", "out_2": "a b"},
     ),
     (
         "a second pass over the folder around the first one gets its pages",
         ["raws"],
-        [reader("raws"), writer("work/pages"), everything("work"), writer("work")],
-        {"work/pages": "a", "work_1/pages": "a b"},
+        [reader("raws"), writer("work/pages"), everything("work"), writer("last")],
+        {"work/pages": "a", "last/pages": "a", "work/pages_1": "a b", "last_1/pages_1": "a b"},
     ),
     (
         "a third one walks past the result of the second",
@@ -151,8 +145,8 @@ TWICE: list[tuple[str, list[str], list[Config], dict[str, str]]] = [
     ),
     (
         "the user's own folder inside an output is read where it is",
-        ["comic", "comic/covers"],
-        [reader("comic"), writer("comic"), reader("comic/covers"), writer("covers")],
+        ["raws", "comic/covers"],
+        [reader("raws"), writer("comic"), reader("comic/covers"), writer("covers")],
         {"comic_1": "a", "comic_2": "a b", "covers": "a", "covers_1": "a b"},
     ),
 ]

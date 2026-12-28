@@ -46,6 +46,7 @@ class Code(str, Enum):
     UNKNOWN_NODE = "unknown_node"
     BAD_OPTIONS = "bad_options"
     CLEAN_REFUSED = "clean_refused"
+    SAME_FOLDER = "same_folder"
 
     # -- files and folders -----------------------------------------------
     PATH_NOT_SET = "path_not_set"

@@ -206,6 +206,31 @@ async def check_archives(checks: Checks, tmp: str) -> None:
         checks.eq(f"there is nothing to unpack in {unpacked} that the run itself makes", (code_of({"d": done}), tree(os.path.join(root, f"last{number}"))), (None, ["a.png"]))
 
 
+async def check_one_folder(checks: Checks, tmp: str) -> None:
+    for number, (name, chains, code) in enumerate((
+        ("the folder of the images", [("raws", "raws")], "same_folder"),
+        ("its full path", [("raws", "{root}/raws")], "same_folder"),
+        ("a longer way to it", [("raws", "./pages/../raws/")], "same_folder"),
+        ("a link to it", [("raws", "link")], "same_folder"),
+        ("the whole storage", [(".", "{root}")], "same_folder"),
+        ("the images of an earlier chain", [("raws", "out"), ("pages", "raws")], "same_folder"),
+        ("a folder inside", [("raws", "raws/output")], None),
+        ("the result of an earlier chain", [("raws", "./out"), ("out", "out")], None),
+    )):
+        for emptied in (False, True):
+            root = os.path.join(tmp, f"one{number}{emptied}")
+            for folder in ("raws", "pages"):
+                make_image(os.path.join(root, folder, "a.png"))
+            pack(os.path.join(root, "raws", "ch1.zip"), "b.png")
+            os.symlink(os.path.join(root, "raws"), os.path.join(root, "link"))
+            before = tree(root)
+            paths = [(source, output.format(root=root)) for source, output in chains]
+            nodes = [node for source, output in paths for node in (reader(source), writer(output))]
+            preprocess = [unarchive("raws"), *clean(*(output for _, output in paths if emptied))]
+            done = await run({"nodes": nodes, "preprocess": preprocess}, root=root)
+            checks.eq(f"writing to {name}{', emptied' * emptied}", (code_of({"d": done}), tree(root) == before), (code, code is not None))
+
+
 async def check_links(checks: Checks, tmp: str) -> None:
     for number, (name, link, target, source, bases) in enumerate((
         ("the images behind a link", "raws", "out/raws", "raws", {}),
@@ -332,6 +357,7 @@ def main() -> int:
         asyncio.run(check_refusals(checks, tmp))
         asyncio.run(check_layouts(checks, tmp))
         asyncio.run(check_archives(checks, tmp))
+        asyncio.run(check_one_folder(checks, tmp))
         asyncio.run(check_links(checks, tmp))
         asyncio.run(check_first(checks, tmp))
         asyncio.run(check_lost_drive(checks, tmp))

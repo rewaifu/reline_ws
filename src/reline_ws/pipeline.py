@@ -138,7 +138,7 @@ def holds(folder: str, path: str) -> bool:
 
 def same_path(one: str, other: str) -> bool:
     try:
-        return one == other or os.path.samefile(one, other)
+        return os.path.abspath(one) == os.path.abspath(other) or os.path.samefile(one, other)
     except OSError:
         return False
 
@@ -478,6 +478,24 @@ def check_device(nodes: list[dict]) -> None:
             )
             error.at = place_of("nodes", item, position)
             raise error
+
+
+def check_folders(nodes: list[dict]) -> None:
+    """Refuse to write into the folder of the images. A second pass may write back into the
+    folder that it reads: the first one has filled it."""
+    sources: list[str] = []
+    results: list[str] = []
+    for reader, writer in chains_of(nodes):
+        source, path = reader["options"]["path"], writer["options"]["path"]
+        if not any(same_path(source, result) for result in results):
+            sources.append(source)
+        if writer["type"] == "folder_writer" and any(same_path(path, one) for one in sources):
+            error = RunError(
+                Code.SAME_FOLDER, f"reading and writing use the same folder: {path}", path=path
+            )
+            error.at = place_of("nodes", writer, 0)
+            raise error
+        results.append(path)
 
 
 def check_model(options: dict) -> None:

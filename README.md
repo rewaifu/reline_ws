@@ -80,8 +80,9 @@ Two rules for whoever changes this code:
 What is refused before anything runs: an upscale this machine may not do (before its model is
 downloaded), an empty path (joined onto `--root` it would *be* the root), a preprocessor this version
 does not know, a reader folder that is not there (unless an archive or an earlier writer makes it),
-and `cleandir` on a folder that holds the root, the models, the saved presets or the images the run
-is about to read (links are followed).
+an output folder that is the folder of the images, however the two paths are written, and `cleandir`
+on a folder that holds the root, the models, the saved presets or the images the run is about to
+read (links are followed).
 
 An output folder that has files in it and is not emptied by `cleandir` is left alone: the result goes
 to the first free of `output_1`, `output_2`…, and the user gets a warning. Only the root itself is

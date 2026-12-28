@@ -17,7 +17,7 @@ import time
 from typing import Any
 from unittest import mock
 
-from _harness import Checks, finish
+from _harness import Checks, finish, no_access
 
 from reline_ws import patches
 from reline_ws.gate import BusyGate
@@ -178,6 +178,22 @@ async def check_emptied(checks: Checks, tmp: str) -> None:
     checks.eq("a folder that is emptied does not go along with the one around it", pages(root), want)
 
 
+async def check_deleted(checks: Checks, tmp: str) -> None:
+    root = os.path.join(tmp, "deleted")
+    make_image(os.path.join(root, "raws", "a.png"))
+    others = ["ch/raws.zip", "notes.txt", "run.py", "stuck/kept.txt", "todo.txt"]
+    for name in ("a.PNG", "a.psd", ".DS_Store", "Thumbs.db", *others):
+        put(os.path.join(root, "out", name), b"")
+    stuck = os.path.join(root, "out", "stuck")
+    if no_access(stuck):
+        others.remove("stuck/kept.txt")
+    done = await run({"nodes": [reader("raws"), writer("out")], "preprocess": clean("out")}, root=root)
+    if os.path.exists(stuck):
+        os.chmod(stuck, 0o755)
+    told = [(item["params"]["names"], item["params"]["count"], item["at"]["node"]) for item in done.get("warnings", []) if item["code"] == "files_deleted"]
+    checks.eq("the user is told what was deleted besides images", told, [(others, len(others), "cleandir")])
+
+
 async def check_names(checks: Checks, tmp: str) -> None:
     root = os.path.join(tmp, "names")
     make_image(os.path.join(root, "raws", "a.png"))
@@ -191,9 +207,10 @@ async def check_names(checks: Checks, tmp: str) -> None:
         ]
 
     os.makedirs(os.path.join(root, "raws", "output", "psd"))
-    put(os.path.join(root, "raws", "output", ".DS_Store"), b"")
+    for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+        put(os.path.join(root, "raws", "output", name), b"")
     make_image(os.path.join(root, "raws", "output", ".ipynb_checkpoints", "old.png"))
-    checks.eq("a folder without files is free", (await told(), pages(root)["raws/output"]), ([], ".DS_Store a"))
+    checks.eq("a folder without files is free", (await told(), pages(root)["raws/output"]), ([], ".DS_Store Thumbs.db a desktop.ini"))
     put(os.path.join(root, "raws", "output_1"), b"a file")
     checks.eq("the first free name is taken, and the user is told", await told(), [("raws/output", "raws/output_2", 1)])
     os.remove(os.path.join(root, "raws", "output_1"))
@@ -392,7 +409,7 @@ def main() -> int:
     patches.apply()
     tmp = tempfile.mkdtemp(prefix="reline_ws_outputs_")
     try:
-        for check in (check_twice, check_emptied, check_names, check_unknown, check_helpers, check_frames):
+        for check in (check_twice, check_emptied, check_deleted, check_names, check_unknown, check_helpers, check_frames):
             asyncio.run(check(checks, tmp))
     finally:
         logging.disable(logging.NOTSET)

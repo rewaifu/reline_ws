@@ -28,8 +28,16 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Collection
 
-from ..errors import Code, RunError, abandon, in_worker
-from ..pipeline import PATH_PREPROCESSORS, check_source, holds, place_of, resolve_path
+from ..errors import MAX_FILES, Code, RunError, abandon, in_worker
+from ..pipeline import (
+    PATH_PREPROCESSORS,
+    PICTURE_EXTENSIONS,
+    check_source,
+    holds,
+    place_of,
+    resolve_path,
+    visible_files,
+)
 from ..progress import ProgressTracker, Stage, Window
 from .archives import dearchive, find_archives
 from .models import install_model, normalize_options, rewrite_upscale_models
@@ -146,6 +154,11 @@ def _run_cleandir(state: StepState, target: str) -> None:
     if not os.path.isdir(target):
         state.done = 1
         return
+    others = [
+        path
+        for path in visible_files(target)
+        if os.path.splitext(path)[1].lower() not in PICTURE_EXTENSIONS
+    ]
     left = 0
     state.changes_files = True
     for entry in os.listdir(target):
@@ -164,6 +177,17 @@ def _run_cleandir(state: StepState, target: str) -> None:
                 f"{left} entries could not be removed from {target}",
                 path=target,
                 count=left,
+            )
+        )
+    deleted = sorted(os.path.relpath(path, target) for path in others if not os.path.lexists(path))
+    if deleted:
+        state.warnings.append(
+            RunError(
+                Code.FILES_DELETED,
+                f"{len(deleted)} files that are not images were deleted from {target}",
+                path=target,
+                count=len(deleted),
+                names=deleted[:MAX_FILES],
             )
         )
     state.done = 1

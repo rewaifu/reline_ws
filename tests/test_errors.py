@@ -33,7 +33,7 @@ from _harness import Checks, finish, no_access
 from resr.tiling import ExactTileSize, MaxTileSize, NoTiling, process_tiles
 
 from reline_ws import patches
-from reline_ws.errors import MAX_DETAIL, MAX_SKIPPED, Code, RunError, explain, in_worker, located
+from reline_ws.errors import MAX_DETAIL, MAX_FILES, Code, RunError, explain, in_worker, located
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs, PlanStep, check_device, holds, images_skipped, sources_of
 from reline_ws.preprocess import StepState, _run_download, run_preprocessors
@@ -282,7 +282,7 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     checks.eq("a folder of such twins has no pictures", code_of({"d": done}), "no_images")
     step = PlanStep("folder_reader", "Folder Reader", None)  # pyright: ignore[reportArgumentType]
     params = images_skipped(step, [f"{number}.png" for number in range(3000)], 3000).params
-    checks.eq("a folder of thousands is named in part and counted in full", (len(params["names"]), params["count"]), (MAX_SKIPPED, 3000))
+    checks.eq("a folder of thousands is named in part and counted in full", (len(params["names"]), params["count"]), (MAX_FILES, 3000))
 
     done = await run({"nodes": [reader(source), writer(os.path.join(tmp, "clean"))]})
     checks.eq("a clean run has nothing to add", "warnings" in done, False)

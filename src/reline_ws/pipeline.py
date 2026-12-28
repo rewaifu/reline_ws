@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
@@ -49,7 +49,7 @@ from reline.static import Node
 from resselt.registry import ArchitectureNotFound
 
 from .environment import cuda_available
-from .errors import MAX_NAMES, MAX_SKIPPED, Code, RunError, in_worker, located, raised_in, reason_of
+from .errors import MAX_FILES, MAX_NAMES, Code, RunError, in_worker, located, raised_in, reason_of
 from .patches import TILE_OVERLAP, unreadable_files
 from .progress import ProgressTracker, Stage, Window
 from .postprocess import IMAGE_EXTENSIONS, natural_key, run_postprocess
@@ -68,6 +68,9 @@ STAGING = ".reline.part"
 PICTURE_EXTENSIONS = frozenset(
     (*IMAGE_EXTENSIONS, ".avif", ".gif", ".heic", ".heif", ".jp2", ".jxl", ".psd", ".tga")
 )
+
+#: what Windows keeps in a folder; other systems start such names with a dot
+SYSTEM_FILES = ("desktop.ini", "thumbs.db")
 
 
 def label_of(node_type: str) -> str:
@@ -155,6 +158,14 @@ def is_result(folder: str, outputs: Collection[str]) -> bool:
     return False
 
 
+def visible_files(folder: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[str]:
+    for path, folders, names in os.walk(folder, onerror=onerror):
+        for name in names:
+            if not name.startswith(".") and name.lower() not in SYSTEM_FILES:
+                yield os.path.join(path, name)
+        folders[:] = [name for name in folders if not name.startswith(".")]
+
+
 def has_files(folder: str) -> bool:
     """Empty folders do not count, a run that failed before its first page leaves them;
     nor does what the system hides there. A folder that cannot be listed ends the run,
@@ -164,11 +175,7 @@ def has_files(folder: str) -> bool:
         if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
             raise error
 
-    for _, folders, names in os.walk(folder, onerror=fail):
-        if any(not name.startswith(".") for name in names):
-            return True
-        folders[:] = [name for name in folders if not name.startswith(".")]
-    return False
+    return next(visible_files(folder, fail), None) is not None
 
 
 def free_folder(folder: str, named: Collection[str]) -> str:
@@ -966,7 +973,7 @@ def images_skipped(step: PlanStep, lost: list[str], total: int) -> RunError:
         f"{len(lost)} of {total} files could not be read and were skipped",
         path=step.path,
         count=len(lost),
-        names=lost[:MAX_SKIPPED],
+        names=lost[:MAX_FILES],
     )
     error.at = step.at
     return error

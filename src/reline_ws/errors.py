@@ -31,8 +31,8 @@ T = TypeVar("T")
 MAX_DETAIL = 8000
 #: how many file names an error or a warning lists; `count` carries the rest
 MAX_NAMES = 5
-#: the same for `images_skipped`: each name there is a page to replace
-MAX_SKIPPED = 1000
+#: the same where every name matters: pages to replace, deleted files
+MAX_FILES = 1000
 
 
 class Code(str, Enum):
@@ -99,6 +99,7 @@ class Code(str, Enum):
     ARCHIVES_SAME_NAME = "archives_same_name"
     IMAGES_SKIPPED = "images_skipped"
     CLEAN_INCOMPLETE = "clean_incomplete"
+    FILES_DELETED = "files_deleted"
     PSD_SKIPPED = "psd_skipped"
     PSD_NONE = "psd_none"
 

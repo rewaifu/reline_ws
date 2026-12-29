@@ -5,15 +5,15 @@ image the chain wrote, the written file is re-read as the background (it
 defines the canvas, so the processed result is never scaled or clipped) and
 the matching source file goes on top as the overlay, fitted per the node's
 `fit` method. The two-layer PSD lands in the `psd/` subfolder of the writer
-output.
+output, that of `ch1/01.png` as `psd/ch1/01.psd`.
 
-Pairing is by file stem (name without extension):
+Pairing is by file stem (name without extension) inside one chapter:
 
 1. images whose stem exists on both sides pair up first;
 2. leftovers pair in OS-like (natural) order — `img2` before `img10` — until
-   either side runs out: a stem missing on either side is skipped quietly.
+   either side runs out.
 
-A PSD that could not be composed, or no pairs at all, does not fail the run — the
+A PSD that could not be composed, or a page without a source, does not fail the run — the
 flat images are already written — but the user is told (`done.warnings`). What
 would fail every next file the same way (no space, no permission) does fail it.
 """
@@ -22,10 +22,11 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from .errors import MAX_NAMES, Code, RunError, explain, in_worker
+from .errors import MAX_FILES, Code, RunError, explain, in_worker
 from .progress import ProgressTracker, Stage, Window
 
 logger = logging.getLogger("uvicorn.error")
@@ -53,7 +54,7 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 
 def natural_key(name: str) -> list[int | str]:
     """OS-like sort key: `img2` before `img10` (numeric runs compare as numbers)."""
-    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+    return [int(part) if part.isdecimal() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
 def _collect_stems(folder: str, state: "PostState") -> dict[str, str]:
@@ -120,18 +121,32 @@ _HOPELESS = (Code.DISK_FULL, Code.NO_PERMISSION, Code.STORAGE_LOST, Code.OUT_OF_
 
 
 def _run_postprocess(
-    state: PostState, processed_dir: str, source_dir: str, fit_name: str, delete_originals: bool = False
+    state: PostState,
+    processed_dir: str,
+    pages: list[str],
+    source_dir: str,
+    fit_name: str,
+    delete_originals: bool = False,
 ) -> None:
     compose_psd, overlay_fit, ImgColor, ImgFormat, read = _pepeline()
-    processed = _collect_stems(processed_dir, state)
-    if not processed:
-        return
-    pairs = pair_stems(processed, _collect_stems(source_dir, state))
-    state.total = len(pairs)
+    chapters: dict[str, dict[str, str]] = {}
+    for page in sorted(pages, key=natural_key):
+        chapter, name = os.path.split(page)
+        path = os.path.join(processed_dir, page)
+        if os.path.isfile(path):
+            chapters.setdefault(chapter, {})[os.path.splitext(name)[0]] = path
+    pairs: list[tuple[str, str, str]] = []
+    for chapter, stems in chapters.items():
+        sources = _collect_stems(os.path.join(source_dir, chapter), state)
+        for stem, processed_path, original_path in pair_stems(stems, sources):
+            pairs.append((os.path.join(chapter, stem), processed_path, original_path))
     if not pairs:
         return
+    paired = {stem for stem, _, _ in pairs}
+    written = [os.path.join(chapter, stem) for chapter, stems in chapters.items() for stem in stems]
+    state.skipped = [stem for stem in written if stem not in paired]
+    state.total = len(written)
     psd_dir = os.path.join(processed_dir, "psd")
-    os.makedirs(psd_dir, exist_ok=True)
     # the binding's OverlayFit members are Capitalized (Fit, Cover, ...),
     # the wire sends lowercase ("fit", "cover", ...) — index by name so an
     # unknown value falls back to Original instead of raising mid-run
@@ -141,6 +156,7 @@ def _run_postprocess(
         if state.stopped:
             return
         psd_path = os.path.join(psd_dir, f"{stem}.psd")
+        os.makedirs(os.path.dirname(psd_path), exist_ok=True)
         try:
             background = read(processed_path, ImgColor.RGB, ImgFormat.U8)
             foreground = read(original_path, ImgColor.RGB, ImgFormat.U8)
@@ -172,6 +188,8 @@ def _run_postprocess(
                 os.remove(processed_path)
             except OSError as exc:
                 logger.warning("postprocess: cannot remove %s: %s", processed_path, exc)
+            with suppress(OSError):
+                os.removedirs(os.path.dirname(processed_path))
         state.done += 1
 
 
@@ -181,6 +199,7 @@ async def run_postprocess(
     window: Window,
     label: str,
     processed_dir: str,
+    pages: list[str],
     source_dir: str,
     fit_name: str,
     delete_originals: bool,
@@ -193,7 +212,14 @@ async def run_postprocess(
     await tracker.open_stage(Stage.PROCESS, window, label=label, node="psd_compose")
     task = asyncio.create_task(
         in_worker(
-            _run_postprocess, state, processed_dir, source_dir, fit_name, delete_originals, **at
+            _run_postprocess,
+            state,
+            processed_dir,
+            pages,
+            source_dir,
+            fit_name,
+            delete_originals,
+            **at,
         )
     )
     while not task.done():
@@ -220,7 +246,7 @@ def _psd_problem(state: PostState, processed_dir: str, source_dir: str) -> RunEr
             path=processed_dir,
             count=len(state.skipped),
             total=state.total,
-            names=state.skipped[:MAX_NAMES],
+            names=state.skipped[:MAX_FILES],
         )
     if state.total == 0:
         return RunError(

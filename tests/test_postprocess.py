@@ -2,16 +2,89 @@
 
 Pure-logic side (no images, no pepeline): matched stems pair first, leftovers
 pair in OS-like order, a stem missing on either side is skipped — never an
-error.
+error. Then whole runs with pages in chapters.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 import sys
+import tempfile
+from typing import Any
+
+import numpy as np
+import pepeline
 
 from _harness import Checks, finish
 
+from reline_ws import patches
 from reline_ws.postprocess import natural_key, pair_stems
+from test_errors import run, writer
+from test_refused import everything
+
+
+def draw(root: str, size: int, greys: dict[str, int]) -> None:
+    for name, grey in greys.items():
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        pepeline.save(np.full((size, size, 3), grey, np.uint8), path)
+
+
+def look(root: str) -> dict[str, tuple[int, int]]:
+    """The greys of every picture in the corner, where a PSD shows the page, and in the
+    middle, where its smaller source lies."""
+    seen = {}
+    for folder, folders, names in os.walk(root):
+        assert folders or names, f"{folder} is empty"
+        for name in names:
+            path = os.path.join(folder, name)
+            image = pepeline.read(path, pepeline.ImgColor.RGB, pepeline.ImgFormat.U8)
+            seen[os.path.relpath(path, root)] = (int(image[0, 0, 0]), int(image[16, 16, 0]))
+    return seen
+
+
+async def check_chapters(checks: Checks, tmp: str) -> None:
+    raws, clean, root = (os.path.join(tmp, name) for name in ("raws", "clean", "root"))
+    left = {f"ch2/{number}.png": 40 for number in range(1, 8)}
+    greys = {"1.png": 10, "ch1/1.png": 20, "ch1/deep/1.png": 30, **left}
+    draw(raws, 32, greys)
+    with open(os.path.join(raws, "cover.png"), "wb") as torn:
+        torn.write(b"not a picture")
+    draw(clean, 8, {"1.png": 110, "2.png": 115, "ch1/1.png": 120, "ch1/deep/1.png": 130})
+    draw(clean, 8, {"cover.png": 140})
+    draw(root, 32, {"1.jpeg": 200, "cover.png": 210})
+    pages = {name: (grey, grey) for name, grey in greys.items()}
+    psds = {"psd/1.psd": (10, 110), "psd/ch1/1.psd": (20, 120), "psd/ch1/deep/1.psd": (30, 130)}
+    own = {"1.jpeg": (200, 200), "cover.png": (210, 210)}
+
+    def psd(path: str, delete: bool, source: str = clean) -> list[dict[str, Any]]:
+        options = {"path": path, "source_path": source, "delete_originals": delete}
+        return [{"type": "psd_postprocess", "options": options}]
+
+    nodes = [everything(raws), writer(".")]
+    done = await run({"nodes": nodes, "postprocess": psd(".", True)}, root=root)
+    kept = own | {name: pages[name] for name in left}
+    checks.eq("only what is in a PSD is deleted, chapters included", look(root), kept | psds)
+    named = [item["params"]["names"] for item in done.get("warnings", [])]
+    lone = [name.removesuffix(".png") for name in left]
+    checks.eq("every page without a source is named", named, [["cover.png"], lone])
+    nodes = [everything(raws), writer("stage"), everything("stage"), writer("final")]
+    await run({"nodes": nodes, "postprocess": psd("stage", False)}, root=root)
+    checks.eq("every page gets the source of its chapter", look(f"{root}/stage"), pages | psds)
+    checks.eq("a second pass does not take the PSDs for pages", look(f"{root}/final"), pages)
+    draw(tmp, 32, {"r1/1.png": 50, "r2/2.png": 60, "bg/a.png": 150, "bg/b.png": 160})
+    for path, delete, source, want in (
+        ("both", False, f"{tmp}/bg", {"1.psd": 150, "2.psd": 160}),
+        ("gone", True, clean, {"1.psd": 110, "2.psd": 115}),
+    ):
+        into = {"type": "folder_writer", "options": {"path": path, "format": "jpeg"}}
+        nodes = [everything(f"{tmp}/r1"), into, everything(f"{tmp}/r2"), into]
+        done = await run({"nodes": nodes, "postprocess": psd(path, delete, source)}, root=root)
+        made = {name: grey for name, (_, grey) in look(f"{root}/{path}/psd").items()}
+        checks.eq("two chains into one folder are paired together", made, want)
+        checks.eq("a page already in a PSD is not asked for again", done.get("warnings"), None)
 
 
 def main() -> int:
@@ -21,6 +94,11 @@ def main() -> int:
         "numeric runs sort as numbers",
         sorted(["img10.png", "img2.png", "img1.png"], key=natural_key),
         ["img1.png", "img2.png", "img10.png"],
+    )
+    checks.eq(
+        "a superscript is not a number",
+        sorted(["5²3.png", "5.png", "10.png"], key=natural_key),
+        ["5.png", "5²3.png", "10.png"],
     )
     checks.eq(
         "letter case does not decide the order",
@@ -49,6 +127,10 @@ def main() -> int:
         [("o/p1", "s/s1"), ("o/p2", "s/s2")],
     )
 
+    logging.disable(logging.CRITICAL)
+    patches.apply()
+    with tempfile.TemporaryDirectory(prefix="reline_ws_psd_") as tmp:
+        asyncio.run(check_chapters(checks, tmp))
     return finish(checks)
 
 

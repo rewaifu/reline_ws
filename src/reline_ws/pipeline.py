@@ -32,7 +32,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 from reline.nodes import (
     INTERNAL_REGISTRY,
@@ -308,6 +308,8 @@ def redirect(chains: list[Chain], postprocess: list[dict], placed: dict[str, str
             continue
         output = follow(options["path"], placed)
         item["options"] = {**options, "path": output}
+        for reader, _ in chains:
+            reader["results"].add(os.path.join(output, "psd"))
         # the PSDs are made right after the chains that write there, before those below
         done = chains
         while done and done[-1][1]["options"]["path"] != output:
@@ -565,18 +567,23 @@ class FolderWriter(FolderWriterNode):
 
     def __init__(self, options: FolderWriterOptions) -> None:
         super(FolderWriterNode, self).__init__(options)
+        self.written: list[str] = []
 
     def single_process(self, file: ImageFile) -> None:
         os.stat(self.options.path)
         super().single_process(file)
+        self.written.append(os.path.join(cast(str, file.dir), f"{file.basename}.{self.options.format}"))
 
 
 def make_folders(steps: list[PlanStep]) -> None:
     """Make the folders of the writers: all of them, or none when one cannot be made."""
     missing: list[str] = []
+    #: chains that write into one folder share its list
+    written: dict[str | None, list[str]] = {}
     try:
         for step in steps:
             if isinstance(step.node, FolderWriter):
+                step.node.written = written.setdefault(step.path, [])
                 with located(fallback=Code.BAD_OPTIONS, path=step.path, **step.at):
                     folder = os.path.abspath(step.node.options.path)
                     while not os.path.lexists(folder) and folder != os.path.dirname(folder):
@@ -744,7 +751,7 @@ async def run_postprocess_for(
     reports one more `process` step instead of a new phase.
     """
     output = writer.path
-    if output is None:
+    if output is None or not isinstance(writer.node, FolderWriter):
         return True
     for position, item in enumerate(postprocess):
         options = item.get("options")
@@ -759,6 +766,7 @@ async def run_postprocess_for(
             window,
             f"{writer.label} PSD",
             output,
+            writer.node.written,
             source,
             str(options.get("fit") or "original"),
             bool(options.get("delete_originals") or False),

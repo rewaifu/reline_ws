@@ -14,7 +14,6 @@ import base64
 import errno
 import logging
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -490,9 +489,8 @@ def check_archives(checks: Checks, tmp: str) -> None:
     out = os.path.join(room, "out")
     broken = put("broken.zip", b"PK\x03\x04 and then nothing")
     error = checks.fails("a broken archive is named", "archive_invalid", extract, broken, out)
-    checks.eq("…by its path", error.params["path"], broken)
-    checks.true(f"…with the unpacker's answer, not its command line: {error.params['reason']}", re.fullmatch(r"\S+ exited with status \d+", error.params["reason"]))
-    checks.true("…which the traceback keeps", "returned non-zero exit status" in error.payload()["detail"])
+    checks.eq("…by its path", error.params, {"path": broken})
+    checks.true("…and the traceback keeps what the unpacker said", "returned non-zero exit status" in error.payload()["detail"])
     checks.true("…and kept", os.path.exists(broken))
     checks.fails("a text file is no archive", "archive_invalid", extract, put("notes.zip", b"plain text\n"), out)
     # interactive, the unpacker asks for the password on the server's terminal

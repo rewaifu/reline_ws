@@ -64,7 +64,7 @@ TWICE: list[tuple[str, list[str], list[Config], dict[str, str]]] = [
     ),
     (
         "a result of long ago is not read either, nor what a broken-off unpacking left",
-        ["raws", "raws/output_10", "raws/ch.zip.reline.part"],
+        ["raws", "raws/output_10", "raws/.reline.part/ch.zip"],
         [everything("raws"), writer("raws/output")],
         {"raws/output": "a", "raws/output_1": "a b"},
     ),

@@ -61,7 +61,7 @@ WRITER_NODES = (FileWriterNode, FolderWriterNode)
 READER_TYPES = ("file_reader", "folder_reader")
 WRITER_TYPES = ("file_writer", "folder_writer")
 
-#: ends the name of the folder an archive is being unpacked into
+#: the folder archives are being unpacked into
 STAGING = ".reline.part"
 
 #: pictures by name, readable here or not (`pepeline` knows no HEIC, AVIF, TGA…)

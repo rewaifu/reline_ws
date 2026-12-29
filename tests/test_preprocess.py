@@ -17,10 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
-from _harness import Checks, finish
+from _harness import Checks, finish, no_access
 
+from reline_ws.errors import located
 from reline_ws.preprocess import _UNPACKING, StepState, _run_cleandir, _run_unarchive, archives, run_preprocessors
-from reline_ws.preprocess.archives import choose_folders, dearchive, find_archives
+from reline_ws.preprocess.archives import choose_folders, dearchive, find_archives, unpacked_folder
 from reline_ws.preprocess.models import find_installed, install_model, rewrite_upscale_models
 from reline_ws.progress import ProgressTracker, preprocess_windows
 
@@ -76,8 +77,13 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
         ("a folder without archives stays as it is", {"raws/1.png": b"old", "raws.zip": page}, ["raws.zip", "raws/1.png"]),
         ("two archives of one name do not mix their pages", {"raws/a.zip": page, "raws/b.cbz": page, "raws/b.zip": two_pages}, ["raws/a/1.png", "raws/b_cbz/1.png", "raws/b_zip/1.png", "raws/b_zip/2.png"]),
         ("…nor do those inside another archive", {"raws/a.zip": pair}, ["raws/a/c_cbz/1.png", "raws/a/c_zip/1.png"]),
-        ("the packed results of the run stay", {"raws/a.zip": page, "raws/output.zip": page, "raws/output/b.zip": page}, ["raws/a/1.png", "raws/output.zip", "raws/output/b.zip"]),
-        ("what a killed run has left is thrown away", {"raws/a.zip.reline.part/half.zip": b"PK", "raws/a.zip": page}, ["raws/a/1.png"]),
+        ("the packed results of the run stay", {"raws/a.zip": page, "raws/output.7z.001": page, "raws/output.zip": page, "raws/output/b.zip": page}, ["raws/a/1.png", "raws/output.7z.001", "raws/output.zip", "raws/output/b.zip"]),
+        ("what a killed run has left is thrown away", {"raws/.reline.part/a.zip/half.zip": b"PK", "raws/a.zip": page}, ["raws/a/1.png"]),
+        ("the volumes of an archive are one archive", {"raws/a.ZIP.001": page, "raws/a.ZIP.002": b"rest", "raws/b.7z.001": page, "raws/b.7z.002": b"rest"}, ["raws/a/1.png", "raws/b/1.png"]),
+        ("…and not a part of another one", {"raws/a.zip.001": page, "raws/a.zip.002": b"rest", "raws/a.zip": two_pages}, ["raws/a_zip/1.png", "raws/a_zip/2.png", "raws/a_zip_001/1.png"]),
+        ("two archives called like volumes are both unpacked", {"raws/a.part1.rar": page, "raws/a.part2.rar": two_pages}, ["raws/a.part1/1.png", "raws/a.part2/1.png", "raws/a.part2/2.png"]),
+        ("…or the second one stays", {"raws/a.zip.001": page, "raws/a.zip.002": two_pages, "raws/b.7z.001": page, "raws/b.7z.002": b"7z\xbc\xaf"}, ["raws/a.zip.002", "raws/a/1.png", "raws/b.7z.002", "raws/b/1.png"]),
+        ("a name may be as long as the disk allows", {f"raws/{'x' * 251}.zip": page}, [f"raws/{'x' * 251}/1.png"]),
         ("the service files of a Mac stay in the archive", {"raws/a.zip": from_a_mac, "raws/._a.zip": b""}, ["raws/._a.zip", "raws/a/._mine/2.png", "raws/a/1.png", "raws/a/__MACOSX/"]),
     ):
         for folder in ("raws", "raws/"):
@@ -86,6 +92,27 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
             outputs = [root, os.path.join(root, "raws", "output")]
             _run_unarchive(StepState(), os.path.join(root, folder), outputs)
             checks.eq(f"{name}: {folder}", files_in(root), after)
+
+    rar4, rar5 = b"Rar!\x1a\x07\x00..s", b"Rar!\x1a\x07\x01\x00...."
+    part, first = rar4 + b"\x11", rar5 + bytes([3, 1, 0, 1])
+    for name, heads, folders in (
+        ("the header of a RAR 5 tells a volume", (first, rar5 + bytes([129, 1, 1, 1, 130, 1, 3])), ["a"]),
+        ("…from a whole archive", (rar5 + bytes([3, 1, 0, 4]),) * 2, ["a.part1", "a.part2"]),
+        ("…also from one that did fit into its first volume", (first, first), ["a", "a.part2"]),
+        ("the header of a RAR 4 tells a volume", (part + b"\x01", part), ["a"]),
+        ("…from a whole archive", (rar4 + b"\x08",) * 2, ["a.part1", "a.part2"]),
+        ("…also from one that did fit into its first volume", (part + b"\x01",) * 2, ["a", "a.part2"]),
+        ("a RAR cut short is no volume", (rar5[:7], rar5[:8]), ["a.part1", "a.part2"]),
+        ("…nor is what is no RAR", (b"no RAR at all",) * 2, ["a.part1", "a.part2"]),
+    ):
+        root = tempfile.mkdtemp(dir=tmp)
+        lay_out(root, {f"a.part{number}.rar": head for number, head in enumerate(heads, 1)})
+        checks.eq(name, [os.path.basename(place) for _, place in find_archives(root)], folders)
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"a.rar": rar4, "a.part1_1.rar": part, **{f"a.part{number}.rar": part for number in ("01", "02", *range(1, 12))}})
+    found = [[os.path.basename(path) for path in files] for files, _ in find_archives(root)]
+    checks.eq("volumes go in their numbers, those of another archive apart", found, [["a.part01.rar", "a.part02.rar"], [f"a.part{number}.rar" for number in range(1, 12)], ["a.part1_1.rar"], ["a.rar"]])
 
     root = tempfile.mkdtemp(dir=tmp)
     checks.raises("a folder that is not there is an error", FileNotFoundError, _run_unarchive, StepState(), os.path.join(root, "raws"))
@@ -98,8 +125,9 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
         ("…and the folder of a third archive is not taken", ["a.rar", "a.zip", "a_zip.7z"], ["a_rar", "a_zip_zip", "a_zip"]),
         ("…nor one that was given already", ["a.tar.gz", "a.zip", "a_tar.gz", "a_tar.zip"], ["a_tar_gz", "a_zip", "a_tar_gz_gz", "a_tar_zip"]),
     ):
-        chosen = choose_folders([f"/raws/{path}" for path in archived])
-        checks.eq(name, [*chosen.values()], [f"/raws/{path}" for path in folders])
+        paths = [f"/raws/{path}" for path in archived]
+        chosen = choose_folders({path: unpacked_folder(path) for path in paths})
+        checks.eq(name, [chosen[path] for path in paths], [f"/raws/{path}" for path in folders])
 
     root = tempfile.mkdtemp(dir=tmp)
     lay_out(root, {"raws/b.cbz": page, "raws/b.zip": page})
@@ -127,6 +155,9 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
         ("a broken archive", {"raws/a.zip": page, "raws/b.zip": b"broken", "raws/c.zip": page}, "raws/b.zip"),
         ("…inside another archive", {"raws/a.zip": spoiled}, "raws/a.zip/b.zip"),
         ("…of the same name as another one", {"raws/a.cbz": page, "raws/a.zip": spoiled}, "raws/a.zip/b.zip"),
+        ("a volume without the one before it", {"raws/a.zip.001": page, "raws/a.zip.003": b"rest"}, "raws/a.zip.003"),
+        ("…without the first one, which an interrupted deletion took", {"raws/a.part10.rar": part, "raws/a.part2.rar": part, "raws/a/1.png": b"new"}, "raws/a.part2.rar"),
+        ("…inside another archive", {"raws/a.zip": packed({"b.7z.002": b"rest"})}, "raws/a.zip/b.7z.002"),
     ):
         root = tempfile.mkdtemp(dir=tmp)
         lay_out(root, before)
@@ -134,6 +165,15 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
             error = checks.fails(f"{name} stops the unpacking, {start} start", "archive_invalid", _run_unarchive, StepState(), os.path.join(root, "raws"))
             checks.eq("…is named by the place to look for it", os.path.relpath(error.params["path"], root), path)
             checks.eq("…and everything is as it was", files_in(root), sorted(before))
+
+    root = tempfile.mkdtemp(dir=tmp)
+    lay_out(root, {"closed/a.zip": page, "secret/a.zip": page})
+    os.chmod(os.path.join(root, "secret", "a.zip"), 0)
+    if no_access(os.path.join(root, "closed")):
+        for name, folder, path in (("a folder closed for writing", "closed", "closed"), ("an archive closed for reading", "secret", "secret/a.zip")):
+            error = checks.fails(name, "no_permission", located()(_run_unarchive), StepState(), os.path.join(root, folder))
+            checks.eq("…is the one that is named", os.path.relpath(error.params["path"], root), path)
+    os.chmod(os.path.join(root, "closed"), 0o755)
 
     both = packed({"c.zip": page, "c/1.png": b"old"})
     many = {f"raws/{number}.zip": page for number in range(7)}
@@ -162,17 +202,17 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
     checks.eq("a folder that no archive goes to is left alone", files_in(root), ["raws/b/2.png", "raws/b_cbz/1.png", "raws/b_zip/1.png"])
 
     root = tempfile.mkdtemp(dir=tmp)
-    lay_out(root, {"raws/a.cbz": page, "raws/a.zip": page})
+    lay_out(root, {"raws/a.cbz": page, "raws/a.zip.001": page, "raws/a.zip.002": b"rest"})
     remove = archives.Path.unlink
 
     def locked(path: archives.Path, **options: Any) -> None:
-        if path.name == "a.zip":
+        if path.name == "a.zip.001":
             raise PermissionError("the file is in use")
         remove(path, **options)
 
     with mock.patch.object(archives.Path, "unlink", locked):
         checks.raises("an archive that cannot be deleted is an error", PermissionError, _run_unarchive, StepState(), os.path.join(root, "raws"))
-    checks.eq("…and the pages are kept once, packed or not", files_in(root), ["raws/a.zip", "raws/a_cbz/1.png"])
+    checks.eq("…and the pages are kept once, packed or not", files_in(root), ["raws/a.zip.001", "raws/a.zip.002", "raws/a_cbz/1.png"])
 
     def torn(path: archives.Path, **options: Any) -> None:
         remove(path, **options)
@@ -180,23 +220,26 @@ def check_unarchive(checks: Checks, tmp: str) -> None:
 
     with mock.patch.object(archives.Path, "unlink", torn):
         checks.raises("…so is one that is gone all the same", OSError, _run_unarchive, StepState(), os.path.join(root, "raws"))
-    checks.eq("…and its pages stay", files_in(root), ["raws/a/1.png", "raws/a_cbz/1.png"])
+    checks.eq("…and its pages stay", files_in(root), ["raws/a.zip.002", "raws/a/1.png", "raws/a_cbz/1.png"])
 
     root = tempfile.mkdtemp(dir=tmp)
-    lay_out(root, {f"raws/{name}": page for name in ("a.zip", "b.zip", "c.cbz", "c.zip")})
+    lay_out(root, {"raws/d.zip.002": b"rest", **{f"raws/{name}": page for name in ("a.zip", "b.zip.001", "c.cbz", "c.zip", "d.zip.001")}})
     unpack = archives.patoolib.extract_archive
     state = StepState()
+    kinds: list[str | None] = []
 
     def meanwhile(archive: str, **options: Any) -> None:
         unpack(archive, **options)
-        checks.eq("the archives are counted before the first one is out", state.total, 4)
+        kinds.append(options["format"])
+        checks.eq("the archives are counted before the first one is out", state.total, 5)
         if archive.endswith("c.zip"):
-            lay_out(root, {"raws/a.zip": two_pages})
-            os.remove(os.path.join(root, "raws", "b.zip"))
+            lay_out(root, {"raws/a.zip": two_pages, "raws/d.zip.002": b"another rest"})
+            os.remove(os.path.join(root, "raws", "b.zip.001"))
 
     with mock.patch.object(archives.patoolib, "extract_archive", meanwhile):
         _run_unarchive(state, os.path.join(root, "raws"))
-    checks.eq("an archive replaced during the unpacking is unpacked again", files_in(root), ["raws/a/1.png", "raws/a/2.png", "raws/b/1.png", "raws/c_cbz/1.png", "raws/c_zip/1.png"])
+    checks.eq("an archive replaced during the unpacking is unpacked again", files_in(root), ["raws/a/1.png", "raws/a/2.png", "raws/b/1.png", "raws/c_cbz/1.png", "raws/c_zip/1.png", "raws/d/1.png"])
+    checks.eq("…also when it was one of the volumes, and those are always for 7z", kinds, [None, "7z", None, None, "7z", None, "7z"])
     checks.eq("…and the user does not hear of the others twice", len(state.warnings), 1)
 
     root = tempfile.mkdtemp(dir=tmp)
@@ -297,7 +340,7 @@ def main() -> int:
         with tarfile.open(inner, "w:gz") as tar:
             tar.add(os.path.join(models, "4x_a.pth"), arcname="img.png")
         make_zip(os.path.join(room, "pack.zip"), {"data/inner.tar.gz": open(inner, "rb").read()})
-        checks.eq("archives are found before unpacking", find_archives(room), [os.path.join(room, "pack.zip")])
+        checks.eq("archives are found before unpacking", find_archives(room), [([os.path.join(room, "pack.zip")], os.path.join(room, "pack"))])
         events: list[tuple[str, bool]] = []
         dearchive(room, lambda name, finished: events.append((name, finished)))
         checks.eq(

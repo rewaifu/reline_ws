@@ -27,6 +27,7 @@ of its own the repeat joins the run it began instead of doing the work twice.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from contextlib import suppress
@@ -214,6 +215,8 @@ async def _run_job(
     async def publish(method: str, payload: dict[str, Any] | None) -> None:
         await registry.publish(record, method, payload)
 
+    # the traceback of a failed run still holds its tensors: gigabytes of video memory
+    gc.collect()
     tracker = ProgressTracker(publish, record.request_id)
     began = time.monotonic()
     logger.info("run %s started: %s", record.run_id, _outline(nodes, preprocess, postprocess))

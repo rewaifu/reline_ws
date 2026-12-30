@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import gc
 import logging
 import os
 import shutil
@@ -31,6 +32,7 @@ import torch
 
 from _harness import Checks, finish, no_access
 from reline.nodes.folder_writer import node as folder_writer
+from reline.static import ImageFile
 from resr.tiling import ExactTileSize, MaxTileSize, NoTiling, process_tiles
 
 from reline_ws import patches
@@ -212,6 +214,20 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     checks.true("…with the traceback for a developer", "PanicException" in done["failure"]["detail"])
     checks.true("…and what the machine runs", {"version", "python", "torch", "reline", "pepeline", "device"} <= done["failure"]["env"].keys())
     checks.true("…and a line for a client that knows no codes", "nodes[1] halftone" in done["error"] and "0/2 done" in done["error"])
+
+    build = PipelineWs.build
+    held: list[bool] = []
+
+    def look_and_build(*args: Any) -> PipelineWs:
+        held.append(any(isinstance(item, ImageFile) for item in gc.get_objects()))
+        return build(*args)
+
+    gc.disable()
+    await run({"nodes": [reader(source), halftone, writer(target)]})
+    with mock.patch.object(PipelineWs, "build", look_and_build):
+        await run({"nodes": [reader(source), writer(os.path.join(tmp, "next"))]})
+    gc.enable()
+    checks.eq("the next run starts without the images of the failed one", held, [False])
 
     # -- a Rust panic in the writer: the folder is there, writing is not allowed --
     sealed = os.path.join(tmp, "sealed")
@@ -589,8 +605,6 @@ async def check_cancelled_worker(checks: Checks) -> None:
         await asyncio.sleep(0.2)
     finally:
         preprocess_module.install_model = original
-    import gc
-
     gc.collect()
     checks.eq("…and its late failure bothers nobody", noise, [])
 

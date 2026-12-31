@@ -129,8 +129,11 @@ def main() -> int:
 
     logging.disable(logging.CRITICAL)
     patches.apply()
-    with tempfile.TemporaryDirectory(prefix="reline_ws_psd_") as tmp:
-        asyncio.run(check_chapters(checks, tmp))
+    try:
+        with tempfile.TemporaryDirectory(prefix="reline_ws_psd_") as tmp:
+            asyncio.run(check_chapters(checks, tmp))
+    finally:
+        logging.disable(logging.NOTSET)
     return finish(checks)
 
 

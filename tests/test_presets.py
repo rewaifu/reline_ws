@@ -133,9 +133,8 @@ async def check_start_is_off_loop(checks: Checks) -> None:
     try:
         conn = Connection(FakeSocket(), BusyGate())
         # no preprocessors: the job goes straight to `build` (which then refuses a
-        # chain without a reader — what matters here is the thread it ran on)
-        level = {"low_input": 0, "high_input": 255, "low_output": 0, "high_output": 255, "gamma": 1.0}
-        await conn.dispatch({"m": "start", "id": 1, "d": {"pipeline": {"nodes": [{"type": "level", "options": level}]}}})
+        # node it does not know — what matters here is the thread it ran on)
+        await conn.dispatch({"m": "start", "id": 1, "d": {"pipeline": {"nodes": [{"type": "nope", "options": {}}]}}})
         record = conn.registry.current()
         assert record is not None and record.task is not None
         await record.task

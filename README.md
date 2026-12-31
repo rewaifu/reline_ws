@@ -79,7 +79,8 @@ Two rules for whoever changes this code:
 
 What is refused before anything runs: an upscale this machine may not do (before its model is
 downloaded), an empty path (joined onto `--root` it would *be* the root), a preprocessor this version
-does not know, a reader folder that is not there (unless an archive or an earlier writer makes it),
+does not know, a chain without a reader or a writer, two of either in a row, a writer above the
+first reader, a reader folder that is not there (unless an archive or an earlier writer makes it),
 an output folder that is the folder of the images, however the two paths are written, and `cleandir`
 on a folder that holds the root, the models, the saved presets or the images the run is about to
 read (links are followed).

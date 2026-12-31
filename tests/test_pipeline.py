@@ -11,7 +11,7 @@ from typing import Any, cast
 
 from _harness import Checks, finish
 
-from reline_ws.pipeline import PipelineWs, PlanStep, label_of, resolve_path, split_config
+from reline_ws.pipeline import PipelineWs, PlanStep, check_order, label_of, resolve_path, split_config
 from reline_ws.pipeline import _run_chain
 from reline.static import Node
 
@@ -109,10 +109,18 @@ def main() -> int:
     reader = {"type": "folder_reader", "options": {"path": source}}
     writer = {"type": "folder_writer", "options": {"path": target}}
 
-    error = checks.fails("a chain without a writer is refused", "no_writer", PipelineWs.build, [reader])
+    error = checks.fails("a chain without a writer is refused", "no_writer", check_order, [reader])
     checks.eq("…pointing at the reader whose images go nowhere", error.at, {"section": "nodes", "index": 0, "node": "folder_reader"})
-    checks.fails("a chain without a reader is refused", "no_reader", PipelineWs.build, [writer])
-    checks.fails("a writer above the reader does not count", "no_writer", PipelineWs.build, [writer, reader])
+    for order in ([writer], [{"type": "level"}]):
+        checks.fails("a chain without a reader is refused", "no_reader", check_order, order)
+    for name, code, order, index in (
+        ("a second reader in a row", "extra_reader", [reader, reader, writer], 1),
+        ("a second writer in a row", "extra_writer", [reader, {"type": "file_writer"}, writer], 2),
+        ("a writer above the reader", "extra_writer", [writer, reader, writer], 0),
+        ("a writer below a switched-off node", "extra_writer", [reader, writer, {**writer, "index": 3}], 3),
+    ):
+        error = checks.fails(f"{name} is refused", code, check_order, order)
+        checks.eq("…by its place", error.at["index"], index)
     backgrounds = {
         "type": "psd_postprocess",
         "options": {

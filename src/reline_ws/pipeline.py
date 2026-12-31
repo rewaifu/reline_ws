@@ -358,32 +358,35 @@ def sources_of(nodes: list[dict], postprocess: list[dict]) -> list[str]:
     return sources
 
 
-def check_steps(steps: list[PlanStep]) -> None:
-    """Refuse a chain that cannot write, before it reads a single file.
+def check_order(nodes: list[dict]) -> None:
+    """Refuse a reader or a writer without a pair, before anything is done for the run.
 
-    A run whose writer is missing — or switched off in the UI, which drops it
-    the same way, or placed above the reader — reads and processes images and
-    then reports success while nothing lands on disk: indistinguishable from "I
-    pressed start and nothing happened". A preprocess-only run has no steps and
-    is left alone.
+    Such a run would report success although the reader's images are saved nowhere or the
+    writer gets none, and `cleandir` would empty the writer's folder all the same. A run
+    without nodes (preprocess only) is left alone.
     """
-    if not steps:
+    kinds = {str(item.get("type")) for item in nodes}
+    # one that `build` does not know may read or write as well
+    if not kinds or any(kind not in INTERNAL_REGISTRY for kind in kinds):
         return
-    if not any(step.is_reader for step in steps):
+    if kinds.isdisjoint(READER_TYPES):
         raise RunError(Code.NO_READER, "pipeline has no reader: nothing would be read")
     #: the reader whose images have nowhere to go yet
-    unsaved: PlanStep | None = None
-    for step in steps:
-        if step.is_writer:
-            unsaved = None
-        elif step.is_reader:
-            if unsaved is not None:
-                break
-            unsaved = step
+    unsaved: dict[str, Any] | None = None
+    for position, item in enumerate(nodes):
+        at = place_of("nodes", item, position)
+        with located(**at):
+            if item["type"] in WRITER_TYPES:
+                if unsaved is None:
+                    raise RunError(Code.EXTRA_WRITER, "no images would reach this writer")
+                unsaved = None
+            elif item["type"] in READER_TYPES:
+                if unsaved is not None:
+                    raise RunError(Code.EXTRA_READER, "two readers in a row, no writer between")
+                unsaved = at
     if unsaved is not None:
-        error = RunError(Code.NO_WRITER, "pipeline has no writer: nothing would be written")
-        error.at = unsaved.at
-        raise error
+        with located(**unsaved):
+            raise RunError(Code.NO_WRITER, "pipeline has no writer: nothing would be written")
 
 
 def check_readers(nodes: list[dict], unpacked: list[str]) -> list[PlanStep]:
@@ -852,7 +855,6 @@ class PipelineWs:
     def build(cls, nodes: list[dict], postprocess: list[dict] | None = None) -> PipelineWs:
         """Construct after the preprocessors ran (they may rewrite options)."""
         steps = [build_step(item, position) for position, item in enumerate(nodes)]
-        check_steps(steps)
         check_postprocess(postprocess or [], nodes)
         # last: a run that is refused creates nothing
         make_folders(steps)

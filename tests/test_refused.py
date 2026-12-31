@@ -90,6 +90,9 @@ REFUSALS: list[tuple[str, str, Callable[[str], Config]]] = [
     ("not one image that opens", "images_unreadable", lambda out: {"nodes": [reader("torn"), writer(out)]}),
     ("no images for both passes", "no_images", lambda out: {"nodes": [reader("notes"), writer(out), reader(out), writer(f"{out}/2")]}),
     ("a second chain that saves nothing", "no_writer", lambda out: {"nodes": [reader("raws"), writer(out), reader("raws")]}),
+    ("a second reader in a row", "extra_reader", lambda out: {"nodes": [reader("raws"), reader("raws"), writer(out)]}),
+    ("a second writer in a row", "extra_writer", lambda out: {"nodes": [reader("raws"), writer("first"), writer(out)]}),
+    ("a node of a plugin that may be the writer", "unknown_node", lambda out: {"nodes": [reader("raws"), {"type": "nope", "options": {}}]}),
     ("a file in place of the second output", "path_conflict", lambda out: {"nodes": [reader("raws"), writer(out), reader("raws"), writer("broken.pth")]}),
     ("a second output that cannot be made", "no_permission", lambda out: {"nodes": [reader("raws"), writer(out), reader("raws"), writer("sealed/new")]}),
 ]
@@ -267,6 +270,11 @@ async def check_first(checks: Checks, tmp: str) -> None:
     ):
         done = await run({"nodes": [reader("rows"), upscale("4x_a"), writer("out")], "preprocess": preprocess}, root=root, models="weights")
         checks.eq(name, (code_of({"d": done}), tree(root)), (code, before))
+
+    pack(os.path.join(root, "raws", "ch1.zip"), "a.png")
+    before = tree(root)
+    done = await run({"nodes": [everything("raws"), everything("raws"), writer("out")], "preprocess": [unarchive("raws")]}, root=root)
+    checks.eq("two readers in a row leave the archives packed", (code_of({"d": done}), tree(root)), ("extra_reader", before))
 
 
 async def check_lost_drive(checks: Checks, tmp: str) -> None:

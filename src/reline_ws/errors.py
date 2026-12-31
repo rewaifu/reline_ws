@@ -43,6 +43,8 @@ class Code(str, Enum):
     EMPTY_PIPELINE = "empty_pipeline"
     NO_READER = "no_reader"
     NO_WRITER = "no_writer"
+    EXTRA_READER = "extra_reader"
+    EXTRA_WRITER = "extra_writer"
     UNKNOWN_NODE = "unknown_node"
     BAD_OPTIONS = "bad_options"
     CLEAN_REFUSED = "clean_refused"

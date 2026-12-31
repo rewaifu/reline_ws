@@ -382,6 +382,27 @@ async def check_psd(checks: Checks, tmp: str) -> None:
     checks.eq("PSD without a backgrounds folder is refused at once", (code_of(conn.ws.last), conn.ws.last["d"]["failure"]["params"]), ("path_not_set", {"option": "source_path"}))
 
 
+async def check_same_names(checks: Checks, tmp: str) -> None:
+    raws, out = os.path.join(tmp, "same_in"), os.path.join(tmp, "same_out")
+    for name in ("1.jpg", "1.png", "10.jpg", "10.png", "ch1/2.jpg", "ch1/2.png", "ch2/2.jpg", "3.png"):
+        make_image(os.path.join(raws, name))
+    os.rename(os.path.join(raws, "ch1", "2.png"), os.path.join(raws, "ch1", "2.psd"))
+    for name in ("3.heic", "3.txt", "4.jfif", "5.jpe", "._1.jpg", "._1.png"):
+        open(os.path.join(raws, name), "wb").close()
+    everything = reader(raws)
+    everything["options"]["recursive"] = True
+    failing = {"type": "halftone", "options": {**HALFTONE, "dot_size": 0}}
+    done = await run({"nodes": [everything, failing, writer(out)]})
+    checks.eq("the namesakes are told before the first page", [item["code"] for item in done["warnings"]], ["pages_same_name"])
+    told, skipped = (await run({"nodes": [everything, writer(out)]}))["warnings"]
+    names = ["1.jpg", "1.png", "10.jpg", "10.png", "ch1/2.jpg", "ch1/2.psd"]
+    want = {"code": "pages_same_name", "params": {"path": raws, "count": 6, "names": names}, "at": {"section": "nodes", "index": 0, "node": "folder_reader"}}
+    checks.eq("pages of one name are told", told, want)
+    made = {os.path.relpath(os.path.join(folder, name), out) for folder, _, files in os.walk(out) for name in files}
+    checks.eq("…and all of them are kept", made, {f"{name}.png" for name in names} | {"3.png", "ch2/2.png"})
+    checks.eq("a broken page is named whatever its extension", skipped["params"]["names"], ["3.heic", "4.jfif", "5.jpe"])
+
+
 # -- models --------------------------------------------------------------------
 
 
@@ -644,6 +665,7 @@ def main() -> int:
         asyncio.run(check_runs(checks, tmp))
         asyncio.run(check_lost_folders(checks, tmp))
         asyncio.run(check_psd(checks, tmp))
+        asyncio.run(check_same_names(checks, tmp))
         check_models(checks, tmp)
         check_downloads(checks, tmp)
         check_archives(checks, tmp)

@@ -9,9 +9,10 @@ output, that of `ch1/01.png` as `psd/ch1/01.psd`.
 
 Pairing is by file stem (name without extension) inside one chapter:
 
-1. images whose stem exists on both sides pair up first;
-2. leftovers pair in OS-like (natural) order — `img2` before `img10` — until
-   either side runs out.
+1. images whose stem exists on both sides pair up first; `001.jpg.png`, one of two
+   pages `001`, takes `001.jpg` if it is there, or else any other `001`;
+2. leftovers pair in OS-like (natural) order — `img2` before `img10`, two pages of one
+   name together — until either side runs out.
 
 A PSD that could not be composed, or a page without a source, does not fail the run — the
 flat images are already written — but the user is told (`done.warnings`). What
@@ -22,6 +23,8 @@ import asyncio
 import logging
 import os
 import re
+from collections import Counter
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,8 +51,10 @@ def _pepeline() -> Any:
     return compose, overlay_fit, pepeline.ImgColor, pepeline.ImgFormat, pepeline.read
 
 
-#: image extensions the matcher walks, same set the folder reader accepts
+#: image extensions the matcher walks
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+#: what counts as a page, the folder reader opens all of these
+READABLE_EXTENSIONS = (*IMAGE_EXTENSIONS, ".gif", ".jfif", ".jpe", ".psb", ".psd")
 
 
 def natural_key(name: str) -> list[int | str]:
@@ -57,8 +62,24 @@ def natural_key(name: str) -> list[int | str]:
     return [int(part) if part.isdecimal() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
-def _collect_stems(folder: str, state: "PostState") -> dict[str, str]:
-    """File stem -> absolute path for every image directly inside `folder`.
+def is_readable(path: str) -> bool:
+    return path.lower().endswith(READABLE_EXTENSIONS)
+
+
+def page_names(paths: list[str]) -> dict[str, str]:
+    """`001.jpg` and `001.png` cannot both become `001.png`: such pages keep the extension."""
+    stems = {path: os.path.splitext(path)[0] for path in paths}
+    wanted = Counter(stem for path, stem in stems.items() if is_readable(path))
+    names = {path: path if wanted[stem] - is_readable(path) else stem for path, stem in stems.items()}
+    # `001.jpg.png` of an earlier run may lie next to them
+    while len(taken := Counter(names.values())) < len(names):
+        names = {path: path if taken[name] > 1 else name for path, name in names.items()}
+    return names
+
+
+def _collect_stems(folder: str, state: "PostState", pages: Collection[str]) -> dict[str, str]:
+    """File stem -> absolute path for every image directly inside `folder`. Of two pages
+    `001`, called `001.jpg` and `001.png` in `pages`, each finds the file it was made from.
 
     Only files `pepeline.read` can actually decode: a broken file is skipped
     here, not mid-run — `compose_psd` would otherwise raise on it (or worse,
@@ -66,16 +87,18 @@ def _collect_stems(folder: str, state: "PostState") -> dict[str, str]:
     """
     _, _, ImgColor, ImgFormat, read = _pepeline()
     found: dict[str, str] = {}
+    own: dict[str, str] = {}
     try:
         entries = sorted(os.listdir(folder), key=natural_key)
     except OSError as exc:
         logger.warning("postprocess: cannot list %s: %s", folder, exc)
         return found
-    for entry in entries:
+    for entry, name in page_names(entries).items():
         if state.stopped:
             break
         stem, ext = os.path.splitext(entry)
-        if ext.lower() not in IMAGE_EXTENSIONS or stem in found:
+        twin = name == entry and entry in pages and is_readable(entry)
+        if not twin and (ext.lower() not in IMAGE_EXTENSIONS or stem in found):
             continue
         path = os.path.join(folder, entry)
         try:
@@ -83,23 +106,32 @@ def _collect_stems(folder: str, state: "PostState") -> dict[str, str]:
         except Exception as exc:
             logger.warning("postprocess: %s unreadable, skipped: %s", entry, exc)
             continue
-        found[stem] = path
-    return found
+        if ext.lower() in IMAGE_EXTENSIONS:
+            found.setdefault(stem, path)
+        if twin:
+            own[entry] = path
+    return found | own
 
 
 def pair_stems(processed: dict[str, str], sources: dict[str, str]) -> list[tuple[str, str, str]]:
     """(stem, processed path, source path): matched stems first, then leftovers
     pair in natural order until either side runs out. A stem missing on either
     side is skipped quietly — pairing never fails, it just yields fewer pairs."""
-    matched = sorted(set(processed) & set(sources), key=natural_key)
-    pairs = [(stem, processed[stem], sources[stem]) for stem in matched]
-    left_processed = sorted(set(processed) - set(sources), key=natural_key)
-    left_sources = sorted(set(sources) - set(processed), key=natural_key)
-    pairs.extend(
-        (proc, processed[proc], sources[src])
-        for proc, src in zip(left_processed, left_sources)
-    )
-    return pairs
+    # two pages of one name take one source, or all the next ones would shift
+    twins = {
+        name: stem
+        for name in processed
+        if is_readable(name) and (stem := os.path.splitext(name)[0]) not in processed
+    }
+    sources = {stem: sources[name] for name, stem in twins.items() if name in sources} | sources
+    groups: dict[str, list[str]] = {}
+    for name in processed:
+        groups.setdefault(name if name in sources else twins.get(name, name), []).append(name)
+    matched = sorted(set(groups) & set(sources), key=natural_key)
+    left_groups = sorted(set(groups) - set(sources), key=natural_key)
+    left_sources = sorted(set(sources) - set(groups) - set(twins.values()), key=natural_key)
+    couples = [*zip(matched, matched), *zip(left_groups, left_sources)]
+    return [(name, processed[name], sources[source]) for group, source in couples for name in groups[group]]
 
 
 FIT_NAMES = ("original", "fit", "cover", "stretch")
@@ -137,7 +169,7 @@ def _run_postprocess(
             chapters.setdefault(chapter, {})[os.path.splitext(name)[0]] = path
     pairs: list[tuple[str, str, str]] = []
     for chapter, stems in chapters.items():
-        sources = _collect_stems(os.path.join(source_dir, chapter), state)
+        sources = _collect_stems(os.path.join(source_dir, chapter), state, stems)
         for stem, processed_path, original_path in pair_stems(stems, sources):
             pairs.append((os.path.join(chapter, stem), processed_path, original_path))
     if not pairs:

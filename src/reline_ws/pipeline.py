@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 from typing import Any, cast
 
 from reline.nodes import (
@@ -52,7 +52,14 @@ from .environment import cuda_available
 from .errors import MAX_FILES, MAX_NAMES, Code, RunError, in_worker, located, raised_in, reason_of
 from .patches import TILE_OVERLAP, unreadable_files
 from .progress import ProgressTracker, Stage, Window
-from .postprocess import IMAGE_EXTENSIONS, natural_key, run_postprocess
+from .postprocess import (
+    IMAGE_EXTENSIONS,
+    READABLE_EXTENSIONS,
+    is_readable,
+    natural_key,
+    page_names,
+    run_postprocess,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -66,7 +73,7 @@ STAGING = ".reline.part"
 
 #: pictures by name, readable here or not (`pepeline` knows no HEIC, AVIF, TGA…)
 PICTURE_EXTENSIONS = frozenset(
-    (*IMAGE_EXTENSIONS, ".avif", ".gif", ".heic", ".heif", ".jp2", ".jxl", ".psd", ".tga")
+    (*READABLE_EXTENSIONS, ".avif", ".heic", ".heif", ".jp2", ".jxl", ".tga")
 )
 
 #: what Windows keeps in a folder; other systems start such names with a dot
@@ -532,6 +539,20 @@ def check_tile(options: dict[str, Any]) -> None:
 SYSTEM_FOLDERS = (".", "lost+found", "System Volume Information", "$RECYCLE.BIN")
 
 
+class Pages(ImageIterator):
+    """The images of a folder, each under a name of its own."""
+
+    @cached_property
+    def names(self) -> dict[str, str]:
+        return page_names(self.image_paths)
+
+    def __next__(self) -> ImageFile | None:
+        page = super().__next__()
+        if page is not None:
+            page.basename = os.path.basename(self.names[self.image_paths[self.current - 1]])
+        return page
+
+
 class FolderReader(FolderReaderNode):
     """Walks past the folders its own config writes to, see `place_outputs`."""
 
@@ -556,6 +577,9 @@ class FolderReader(FolderReaderNode):
             with located():
                 os.listdir(dir_path)
         return super()._scandir(dir_path)
+
+    def single_process(self, _: object) -> Pages:
+        return Pages(self._scandir(self.dir_path), self.dir_path, self.mode)
 
 
 class FolderWriter(FolderWriterNode):
@@ -874,6 +898,11 @@ class PipelineWs:
                     break
             chain = self.steps[index + 1 : end]
 
+            if isinstance(data, Pages):
+                problem = pages_same_name(step, data)
+                if problem is not None:
+                    await tracker.warn(problem)
+
             if chain:
                 finished = await self._run_chain_group(
                     tracker, cancel_event, image_window, step, chain, data, total
@@ -983,6 +1012,23 @@ def nothing_read(step: PlanStep, unread: list[str]) -> RunError:
         error = RunError(
             Code.NO_IMAGES, f"no images found in: {path}", path=path, files=len(unread)
         )
+    error.at = step.at
+    return error
+
+
+def pages_same_name(step: PlanStep, data: Pages) -> RunError | None:
+    """The pages that are saved with a double extension."""
+    kept = [path for path, name in data.names.items() if name == path and is_readable(path)]
+    names = pictures([os.path.relpath(path, data.dir_path) for path in kept])
+    if not names:
+        return None
+    error = RunError(
+        Code.PAGES_SAME_NAME,
+        f"{len(names)} pages share their names in {step.path}, the results keep the extension",
+        path=step.path,
+        count=len(names),
+        names=names[:MAX_FILES],
+    )
     error.at = step.at
     return error
 

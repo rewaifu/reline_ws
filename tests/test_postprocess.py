@@ -20,7 +20,7 @@ import pepeline
 from _harness import Checks, finish
 
 from reline_ws import patches
-from reline_ws.postprocess import natural_key, pair_stems
+from reline_ws.postprocess import natural_key, page_names, pair_stems
 from test_errors import run, writer
 from test_refused import everything
 
@@ -86,6 +86,21 @@ async def check_chapters(checks: Checks, tmp: str) -> None:
         checks.eq("two chains into one folder are paired together", made, want)
         checks.eq("a page already in a PSD is not asked for again", done.get("warnings"), None)
 
+    twins, one = f"{tmp}/twins", f"{tmp}/one"
+    drawn = {"1.jpg": 10, "1.jpg.png": 30, "1.png": 50, "2.png": 90, "2.png.webp": 95, "3.png": 99, "4.gif": 70, "4.png": 80}
+    names = ["1.jpg", "1.jpg.png", "1.png", "2", "2.png", "3", "4.gif", "4.png"]
+    greys = dict(zip(names, drawn.values()))
+    draw(twins, 32, drawn)
+    draw(one, 8, {"1.png": 150, "2.png": 190, "3.bmp": 155, "3.jpg": 160, "3.webp": 165, "4.gif": 170, "4.webp": 180})
+    os.rename(f"{one}/3.bmp", f"{one}/3")
+    pages = {f"{name}.png": (grey, grey) for name, grey in greys.items()}
+    for source, tops in ((twins, greys), (one, {"1.jpg": 150, "1.png": 150, "2": 190, "3": 160, "4.gif": 170, "4.png": 180})):
+        once, twice = (f"{os.path.basename(source)}_{number}" for number in (1, 2))
+        nodes = [everything(twins), writer(once), everything(once), writer(twice)]
+        await run({"nodes": nodes, "postprocess": psd(twice, False, source)}, root=root)
+        psds = {f"psd/{name}.psd": (greys[name], top) for name, top in tops.items()}
+        checks.eq("both pages of one name get a source", look(f"{root}/{twice}"), pages | psds)
+
 
 def main() -> int:
     checks = Checks("postprocess")
@@ -125,6 +140,29 @@ def main() -> int:
             )
         ],
         [("o/p1", "s/s1"), ("o/p2", "s/s2")],
+    )
+
+    for names, sources, want in (
+        ("1.jpg 1.png a", "1 b", "1 1 b"),
+        ("1.jpg 1.png a", "b c", "b b c"),
+        ("1.jpg 1.png a", "1 1.jpg 1.png b", "1.jpg 1.png b"),
+        ("1.jpg 1.png a", "1.jpg b", "1.jpg 1.jpg b"),
+        ("2 2.png a", "b c d", "b c d"),
+        ("ch1.5 ch1.6", "ch1 x", "ch1 x"),
+    ):
+        made, given = ({name: name for name in side.split()} for side in (names, sources))
+        pairs = {page: source for _, page, source in pair_stems(made, given)}
+        checks.eq(f"pages {names} take {want}", pairs, dict(zip(names.split(), want.split())))
+
+    checks.eq(
+        "pages of one name keep the extension",
+        page_names(["1.psb", "1.PNG", "1.txt", "2.png", "2.bak", "3.ico"]),
+        {"1.psb": "1.psb", "1.PNG": "1.PNG", "1.txt": "1.txt", "2.png": "2", "2.bak": "2.bak", "3.ico": "3"},
+    )
+    checks.eq(
+        "…next to the results of an earlier run too",
+        page_names(["1.jpg", "1.png", "1.jpg.png", "1.jpg.png.png"]),
+        {name: name for name in ("1.jpg", "1.png", "1.jpg.png", "1.jpg.png.png")},
     )
 
     logging.disable(logging.CRITICAL)

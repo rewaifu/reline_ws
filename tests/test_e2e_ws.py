@@ -9,6 +9,7 @@ invariant (a broken run never ends in a successful `done`).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import socket
@@ -413,6 +414,49 @@ async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
         checks.eq("a later ls keeps browsing there", sorted(listing["d"]["entries"]), [f"img_{index:03d}.png" for index in range(10)])
 
 
+async def panel(checks: Checks, tmp: str, origin: str) -> None:
+    config = pipeline([
+        {"type": "folder_reader", "options": {"path": os.path.join(tmp, "in"), "mode": "rgb"}},
+        {"type": "level", "options": LEVEL_OPTIONS},
+        {"type": "folder_writer", "options": {"path": "panel_out", "format": "png"}},
+    ])
+    async with websockets.connect(origin + "/run") as editor, websockets.connect(origin + "/panel") as ui:
+        async def ask(method: str, **fields: Any) -> dict:
+            await ui.send(json.dumps({"m": method, **fields}))
+            return json.loads(await asyncio.wait_for(ui.recv(), 10))
+
+        name = "draft.json"
+        checks.true("panel starts without a draft", name not in (await ask("list")).get("d", {}))
+        content = json.dumps({"id": "draft", "name": "draft", "pipeline": config})
+        await send(editor, {"m": "config_write", "id": 1, "d": {"name": name, "content": content}})
+        await read_frame(editor)
+        folder = Path(tmp) / "base/presets"
+        checks.true("editor file excludes the pipeline", "pipeline" not in json.loads((folder / name).read_text()))
+        runnable = folder / "pipelines" / name
+        checks.eq("the second file is a standalone run config", json.loads(runnable.read_text()), config)
+        version = (await ask("list"))["d"][name]["version"]
+        checks.eq("panel rejects a stale selection", (await ask("start", file=name, version="old"))["m"], "error")
+        original = runnable.read_bytes()
+        runnable.write_text("{}")
+        checks.eq("a mismatched pair cannot run", (await ask("start", file=name, version=version))["m"], "error")
+        runnable.write_bytes(original)
+        await ask("list")
+        accepted = await ask("start", file=name, version=version)
+        checks.eq("panel starts the saved pipeline", accepted["m"], "accepted")
+        progress = False
+        while True:
+            frame = json.loads(await asyncio.wait_for(ui.recv(), 30))
+            progress |= frame["m"] == "progress"
+            if frame["m"] == "done":
+                checks.true("panel receives progress and completion", progress and frame["d"]["ok"])
+                break
+        checks.eq("panel uses the saved output path", len(list((Path(tmp) / "base/panel_out").glob("*.png"))), 12)
+        await send(editor, {"m": "config_delete", "id": 2, "d": {"name": name}})
+        await read_frame(editor)
+        checks.true("deleting also removes the pipeline", not runnable.exists())
+        checks.true("panel sees deletion", name not in (await ask("list")).get("d", {}))
+
+
 def main() -> int:
     checks = Checks("e2e ws")
     print("e2e ws:", flush=True)
@@ -458,6 +502,7 @@ def main() -> int:
             raise AssertionError(f"server did not start on port {port}:\n{read_log(log_path)}")
         checks.ok("the server answers on the endpoint")
         asyncio.run(scenario(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        asyncio.run(panel(checks, tmp, f"ws://127.0.0.1:{port}"))
         # Deployment probes, the ones a 502 hunt needs: `/health` proves the
         # origin is alive, and a plain GET on `/run` is 404 because the route
         # only speaks the WebSocket upgrade.

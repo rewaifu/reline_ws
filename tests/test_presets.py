@@ -4,17 +4,20 @@ must never block the loop."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 from _harness import Checks, finish
 
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs
+from reline_ws.panel import scan
 from reline_ws.protocol import E_CONFIG_LIST, E_CONFIG_WRITE, E_ERROR
 from reline_ws.server import watch_loop_lag
 from reline_ws.session import Connection
@@ -75,6 +78,17 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await conn.dispatch({"m": "config_delete", "id": 11, "d": {"name": "user-1.json"}})
     await conn.dispatch({"m": "config_list", "id": 12, "d": {}})
     checks.eq("a deleted preset is gone from the list", conn.ws.last["d"]["entries"], [])
+
+    directory = Path(folder)
+    (directory / "default.json").write_text('{"id":"default","name":"Default","pipeline":{}}')
+    checks.eq("the panel ignores stock presets", scan(directory, {}), {})
+    preset = {"id": "user-2", "name": "Проверка", "nodes": [{"uid": "a"}], "pipeline": {"nodes": []}}
+    for pipeline in (preset["pipeline"], None):
+        preset["pipeline"] = pipeline
+        await conn.dispatch({"m": "config_write", "id": 20, "d": {"name": "user-2.json", "content": json.dumps(preset)}})
+        checks.eq("the editor keeps node state", json.loads((directory / "user-2.json").read_text())["nodes"], preset["nodes"])
+        checks.eq("only valid presets have a runnable copy", (directory / "pipelines/user-2.json").exists(), pipeline is not None)
+        checks.eq("panel readiness follows validation", scan(directory, {})["user-2.json"]["ready"], pipeline is not None)
 
     # -- a relative folder lands under the launch root --------------------------
     rooted = Connection(FakeSocket(), BusyGate(), root=tmp, presets_dir="saved")

@@ -1,7 +1,7 @@
 """The model database: the list of upscale models a client may pick and download.
 
 The list lives at a public URL (`https://mdb.yor.ovh/v1/files`). Whether that
-URL is reachable depends on *where* a machine is — a Colab VM, a home server
+URL is reachable depends on *where* a machine is — a cloud VM, a home server
 and a browser behind a school firewall each see a different internet — so the
 runner fetches it and the client asks the runner. The deployment decides the
 access, not whoever opens the page.
@@ -27,6 +27,7 @@ import os
 import tempfile
 import time
 import urllib.request
+from http.client import HTTPException
 from typing import Any, Callable
 
 logger = logging.getLogger("uvicorn.error")
@@ -173,8 +174,9 @@ class ModelCatalog:
         try:
             body = await asyncio.to_thread(self._fetch, self.url)
             files = parse_files(body)
-        except (ModelDbError, OSError) as exc:
-            # urllib's errors are OSErrors: URLError, HTTPError, timeouts
+        except (ModelDbError, OSError, ValueError, HTTPException) as exc:
+            # urllib's errors are OSErrors (URLError, HTTPError, timeouts), except
+            # for an address it cannot use at all: that is one of the other two
             self.last_error = str(exc) or type(exc).__name__
             logger.warning("model db: %s unavailable: %s", self.url, self.last_error)
             return False

@@ -7,12 +7,13 @@ import os
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, cast
 
 from _harness import Checks, finish
 
-from reline_ws.pipeline import PipelineWs, PlanStep, label_of, resolve_path, split_config
+from reline_ws.pipeline import PipelineWs, PlanStep, check_order, label_of, resolve_path, split_config
 from reline_ws.pipeline import _run_chain
+from reline.static import Node
 
 
 class FakeNode:
@@ -31,7 +32,7 @@ class FakeNode:
 def fake_steps(costs: list[float]) -> tuple[list[PlanStep], list[FakeNode]]:
     nodes = [FakeNode(cost) for cost in costs]
     steps = [
-        PlanStep(type=f"fake_{index}", label=f"Fake {index}", node=node)
+        PlanStep(type=f"fake_{index}", label=f"Fake {index}", node=cast(Node, node))
         for index, node in enumerate(nodes)
     ]
     return steps, nodes
@@ -46,8 +47,8 @@ def main() -> int:
     checks.eq("map config splits", (len(nodes), len(preprocess)), (1, 1))
     legacy_nodes, legacy_preprocess = split_config([{"type": "level"}])
     checks.eq("legacy flat config still runs", (len(legacy_nodes), legacy_preprocess), (1, []))
-    checks.raises("a non-map config is rejected", ValueError, split_config, "nope")
-    checks.raises("node lists must be lists", ValueError, split_config, {"nodes": "x"})
+    checks.fails("a non-map config is rejected", "invalid_config", split_config, "nope")
+    checks.fails("node lists must be lists", "invalid_config", split_config, {"nodes": "x"})
 
     checks.eq("paths join onto root", resolve_path("in", "/data"), "/data/in")
     checks.eq("absolute paths survive", resolve_path("/data/in", "/data"), "/data/in")
@@ -91,7 +92,8 @@ def main() -> int:
     checks.eq("a bare model name waits for its download", model_of("4x_fake"), "4x_fake")
     checks.eq("a mounted path is left alone", model_of("/mnt/models/4x_a.pth"), "/mnt/models/4x_a.pth")
     checks.eq("a relative model path lands under root", model_of("weights/4x_a.pth"), "/data/weights/4x_a.pth")
-    checks.eq("…also without a slash", model_of("4x_a.pth"), "/data/4x_a.pth")
+    for name in ("4x_a.pth", "4x_a.pt", "4x_a.ckpt", "4x_a.safetensors"):
+        checks.eq(f"…also without a slash: {name}", model_of(name), f"/data/{name}")
     checks.eq("a model url is not a path", model_of("https://cdn.example/4x_a.pth"), "https://cdn.example/4x_a.pth")
     checks.eq("nothing is invented without root", PipelineWs.prepare_config({"nodes": [{"type": "upscale", "options": {"model": "weights/4x_a.pth"}}]}, None)[0][0]["options"]["model"], "weights/4x_a.pth")
 
@@ -99,16 +101,6 @@ def main() -> int:
     checks.eq("single word types stay", label_of("upscale"), "Upscale")
 
     # -- a chain that cannot write is refused, not silently green --------
-    def raises_with(name: str, fragment: str, fn: Any, *args: Any) -> None:
-        """`raises`, plus the message: these texts reach the user's run log."""
-        try:
-            fn(*args)
-        except ValueError as exc:
-            assert fragment in str(exc), f"{name}: {exc!r} does not mention {fragment!r}"
-            checks.ok(name)
-            return
-        raise AssertionError(f"{name}: expected ValueError")
-
     work = tempfile.mkdtemp(prefix="reline_ws_steps_")
     source = os.path.join(work, "in")
     target = os.path.join(work, "out")
@@ -117,25 +109,30 @@ def main() -> int:
     reader = {"type": "folder_reader", "options": {"path": source}}
     writer = {"type": "folder_writer", "options": {"path": target}}
 
-    raises_with("a chain without a writer is refused", "no writer", PipelineWs.build, [reader])
-    raises_with("a chain without a reader is refused", "no reader", PipelineWs.build, [writer])
-    raises_with(
-        "a missing postprocess source folder is refused by name",
-        "postprocess source folder does not exist",
-        PipelineWs.build,
-        [reader, writer],
-        [
-            {
-                "type": "psd_postprocess",
-                "options": {
-                    "path": target,
-                    "source_path": os.path.join(work, "nope"),
-                    "fit": "original",
-                    "delete_originals": False,
-                },
-            }
-        ],
-    )
+    error = checks.fails("a chain without a writer is refused", "no_writer", check_order, [reader])
+    checks.eq("…pointing at the reader whose images go nowhere", error.at, {"section": "nodes", "index": 0, "node": "folder_reader"})
+    for order in ([writer], [{"type": "level"}]):
+        checks.fails("a chain without a reader is refused", "no_reader", check_order, order)
+    for name, code, order, index in (
+        ("a second reader in a row", "extra_reader", [reader, reader, writer], 1),
+        ("a second writer in a row", "extra_writer", [reader, {"type": "file_writer"}, writer], 2),
+        ("a writer above the reader", "extra_writer", [writer, reader, writer], 0),
+        ("a writer below a switched-off node", "extra_writer", [reader, writer, {**writer, "index": 3}], 3),
+    ):
+        error = checks.fails(f"{name} is refused", code, check_order, order)
+        checks.eq("…by its place", error.at["index"], index)
+    backgrounds = {
+        "type": "psd_postprocess",
+        "options": {
+            "path": target,
+            "source_path": os.path.join(work, "nope"),
+            "fit": "original",
+            "delete_originals": False,
+        },
+    }
+    error = checks.fails("a missing backgrounds folder is refused", "path_not_found", PipelineWs.build, [reader, writer], [backgrounds])
+    checks.eq("…by name", error.params["path"], os.path.join(work, "nope"))
+    checks.eq("…and place", error.at, {"section": "postprocess", "index": 0, "node": "psd_postprocess"})
     checks.eq("a reader with a writer passes", len(PipelineWs.build([reader, writer]).steps), 2)
     checks.eq("nothing to chain is not an error here", len(PipelineWs.build([]).steps), 0)
 
@@ -145,6 +142,7 @@ def main() -> int:
     cancel = asyncio.Event()
     hot = _run_chain(steps, object(), timings, cancel)
     checks.eq("every node saw the image", [node.calls for node in nodes], [1, 1, 1])
+    assert hot is not None
     checks.eq("the slowest node is reported", hot.label, "Fake 1")
     checks.true("timings are measured", all(timing > 0 for timing in timings))
 

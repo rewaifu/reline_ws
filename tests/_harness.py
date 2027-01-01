@@ -18,6 +18,8 @@ SRC = os.path.join(REPO_ROOT, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
+from reline_ws.errors import RunError  # noqa: E402 - needs SRC on the path
+
 
 class Checks:
     """Collects check names; failing assertions abort the test file."""
@@ -49,6 +51,22 @@ class Checks:
             self.ok(name)
             return
         raise AssertionError(f"{name}: expected {exc.__name__}")
+
+    def fails(self, name: str, code: str, fn: Any, *args: Any, **kwargs: Any) -> RunError:
+        """`fn` must raise a `RunError` with this code; returns it for a closer look."""
+        try:
+            fn(*args, **kwargs)
+        except RunError as error:
+            assert error.code.value == code, f"{name}: got [{error.code.value}] {error}, want [{code}]"
+            self.ok(name)
+            return error
+        raise AssertionError(f"{name}: expected a RunError with the code {code!r}")
+
+
+def no_access(folder: str) -> bool:
+    """Take the write permission away; False when that changes nothing (root)."""
+    os.chmod(folder, 0o555)
+    return not os.access(folder, os.W_OK)
 
 
 def finish(checks: Checks) -> int:

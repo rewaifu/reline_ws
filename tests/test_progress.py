@@ -121,6 +121,25 @@ async def scenario(checks: Checks) -> None:
     checks.eq("…under its own name", recorder.last["phase"], "process")
     checks.eq("…and drops the download counters", ("done" in recorder.last, "bytes_done" in recorder.last), (False, False))
 
+    await tracker.open_stage(Stage.PROCESS, image_window, label="Sharp", node="sharp", total=10)
+    clock.advance(100.0)
+    await tracker.update(done=10)
+    await tracker.open_bar(Stage.READ, label="Folder Writer PSD", node="psd_compose")
+    clock.advance(20.0)
+    await tracker.update()
+    checks.eq("a bar of its own starts at zero, the run goes on", (recorder.last["percent"], recorder.last["phase"], recorder.last["elapsed"]), (0, "process", 120.0))
+    checks.eq("…with no time left before the first PSD", "eta" in recorder.last, False)
+    await tracker.open_bar(Stage.PROCESS, label="Folder Writer PSD", node="psd_compose", total=4)
+    clock.advance(0.4)
+    await tracker.update(done=1)
+    checks.eq("…and the time before them is not counted as theirs", (recorder.last["percent"], recorder.last.get("eta")), (25, None))
+    clock.advance(1.6)
+    await tracker.update(done=2)
+    checks.eq("…nor later", (recorder.last["percent"], recorder.last["eta"]), (50, 2.0))
+    clock.advance(10.0)
+    await tracker.tick()
+    checks.eq("until the next one only the elapsed time goes on", recorder.last, recorder.progress[-2] | {"elapsed": 132.0})
+
     # download: bytes, not items
     clock2 = FakeClock()
     recorder2 = Recorder()
@@ -133,6 +152,9 @@ async def scenario(checks: Checks) -> None:
     checks.eq("download percent comes from the bytes", frame["percent"], 30)
     checks.eq("download speed is bytes per second", frame["rate"], 2048.0)
     checks.eq("no item counters while downloading", "done" in frame, False)
+    checks.eq("download has an eta", frame["eta"], 4.7)
+    await downloader.open_stage(Stage.READ, Window(0.0, 0.0))
+    checks.eq("a stage without a share of the bar does not inherit it", (recorder2.last["percent"], "eta" in recorder2.last), (30, False))
 
 
 def run_tracker_checks(checks: Checks) -> None:

@@ -1,4 +1,4 @@
-"""Detailed run progress: one monotone `percent` per *phase* plus stage,
+"""Detailed run progress: one monotone `percent` per *bar* plus stage,
 counters, rate and ETA (WS_API.md, `progress`).
 
 A run has up to two phases, and the bar is a single 0..100 scale *inside* one
@@ -6,6 +6,7 @@ of them: the preprocessors (downloads, unpacks) fill it from 0 %, and when they
 are through the process phase starts its own scale from 0 % again. Within a
 phase each stage gets a *window* on that scale and reports `done/total`; the
 tracker does the arithmetic, so the runner only ever says "stage X at n/m".
+The PSDs at the end of the process phase have a bar of their own.
 
 Sends are throttled (5/s) so a 10k-image run cannot flood the socket, and
 `rate`/`eta` are derived from wall time, not from call counts.
@@ -17,6 +18,9 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable
+
+from .errors import RunError
+from .protocol import E_WARNING
 
 SendEvent = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -132,6 +136,7 @@ class ProgressTracker:
         self._stage_start_done = 0
         self._stage_start_percent = 0.0
         self._last_sent = -MIN_INTERVAL_S
+        self._last_frame: dict[str, Any] = {}
         self._bytes_done = 0
         self._bytes_total = 0
 
@@ -146,6 +151,11 @@ class ProgressTracker:
         return self._clock() - self._started
 
     # -- public API ------------------------------------------------------
+
+    async def warn(self, problem: RunError) -> None:
+        """Something went wrong and the run goes on: the user hears of it at once
+        instead of finding pages missing later."""
+        await self._send(E_WARNING, problem.payload())
 
     async def begin_phase(self, phase: Phase) -> None:
         """Enter a phase: the bar goes back to zero and takes its own clock.
@@ -172,6 +182,11 @@ class ProgressTracker:
         # the reset must reach the UI now, not after the throttle window
         self._last_sent = -MIN_INTERVAL_S
         await self._emit(now, force=True)
+
+    async def open_bar(self, stage: Stage, *, label: str, node: str, total: int = 0) -> None:
+        """Enter a stage that has the bar to itself: it starts from zero, `elapsed` goes on."""
+        self._percent = 0.0
+        await self.open_stage(stage, Window(0.0, 100.0), label=label, node=node, total=total)
 
     async def open_stage(
         self,
@@ -240,6 +255,10 @@ class ProgressTracker:
         self._percent = max(self._percent, target)
         await self._emit(now, force=force)
 
+    async def tick(self) -> None:
+        """Nothing new is finished: only `elapsed` goes on, or the time left would grow."""
+        await self._send("progress", self._last_frame | {"elapsed": round(self.elapsed, 1)})
+
     def _stage_percent(self) -> float:
         """Where the current stage is inside its window.
 
@@ -250,7 +269,7 @@ class ProgressTracker:
         return self._window.percent(self._done, self._total)
 
     async def finish(self) -> None:
-        """Terminal frame: the bar is full and the run has nothing left."""
+        """Last frame of a bar: it is full, even when there was nothing to do."""
         self._percent = 100.0
         await self._emit(self._clock(), force=True)
         self._stage = None
@@ -274,7 +293,11 @@ class ProgressTracker:
 
     def _percent_rate(self, now: float) -> float | None:
         """Percent per second, blended: the local slope reacts to a slow node,
-        the global average keeps the estimate sane right after a stage opens."""
+        the global average keeps the estimate sane right after a stage opens,
+        unless the bar starts with that stage.
+        A stage without a share of the bar has neither: it does not move it."""
+        if self._window.span <= 0:
+            return None
         elapsed = now - self._started
         local_elapsed = now - self._stage_started
         local = None
@@ -284,7 +307,7 @@ class ProgressTracker:
                 local = moved / local_elapsed
         if local is not None:
             return local
-        if elapsed >= MIN_RATE_WINDOW_S and self._percent > 0:
+        if elapsed >= MIN_RATE_WINDOW_S and self._stage_start_percent > 0:
             return self._percent / elapsed
         return None
 
@@ -318,4 +341,5 @@ class ProgressTracker:
         percent_rate = self._percent_rate(now)
         if percent_rate is not None and percent_rate > 0 and percent < 100:
             payload["eta"] = round((100.0 - percent) / percent_rate, 1)
+        self._last_frame = payload
         await self._send("progress", payload)

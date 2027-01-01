@@ -47,7 +47,7 @@ def main() -> int:
     checks.eq("bytes travel as msgpack bin", (type(blob), blob), (bytes, b"\x00\x01\xff"))
     checks.eq("floats survive", unpack(pack({"d": {"eta": 12.5}}))["d"]["eta"], 12.5)
     checks.eq("nothing is stringified", unpack(pack({"d": {"done": 42}}))["d"]["done"], 42)
-    checks.raises("a list is not an envelope", FrameError, unpack, pack([1, 2, 3]))
+    checks.raises("a list is not an envelope", FrameError, unpack, pack([1, 2, 3]))  # pyright: ignore[reportArgumentType]
     checks.raises("junk is not an envelope", FrameError, unpack, b"\xc1")
 
     # -- payloads ------------------------------------------------------
@@ -58,6 +58,10 @@ def main() -> int:
     cancelled = done_payload(ok=False, cancelled=True)
     checks.eq("cancel is its own outcome", (cancelled["ok"], cancelled["cancelled"]), (False, True))
     checks.eq("errors default to non-fatal", error_payload("x")["fatal"], False)
+    checks.eq("no failure, no key: old clients see the old frame", "failure" in error_payload("x") or "failure" in bad_payload, False)
+    checks.eq("…and a clean run carries no empty warnings", "warnings" in done_payload(ok=True, warnings=[]), False)
+    # a file name that is not UTF-8, the way Python reads it from a Linux disk
+    checks.eq("a broken file name does not break the frame", unpack(pack({"d": {"name": "p\udce3.png"}})), {"d": {"name": "p?.png"}})
 
     # -- the size budget ------------------------------------------------
     structured = frame_size(event(M_START, 1, {"pipeline": CONFIG}))

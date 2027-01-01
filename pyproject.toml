@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reline-websocet"
-version = "0.2.0"
+version = "0.3.0"
 description = "WebSocket runner for reline image pipelines (MessagePack protocol)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -12,7 +12,9 @@ dependencies = [
     "fastapi[standard]>=0.129.0",
     "msgpack>=1.2.2",
     "patool>=4.1.0",
+    "pepeline>=1.4.0",
     "reline>=1.5.3",
+    "resr>=1.1.1",
     "uvicorn>=0.40.0",
 ]
 

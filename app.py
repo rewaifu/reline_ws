@@ -50,8 +50,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--root",
         default=os.environ.get("RELINE_ROOT"),
-        help="base for every relative path in a config; absent means paths are "
-        "used exactly as written (default: RELINE_ROOT)",
+        help="existing folder, the base for every relative path in a config; absent "
+        "means paths are used exactly as written (default: RELINE_ROOT)",
     )
     parser.add_argument(
         "--models",

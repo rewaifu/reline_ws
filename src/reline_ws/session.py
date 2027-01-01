@@ -16,7 +16,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Generic, Protocol, TypeVar
+
+from .errors import Code, RunError, explain
 from .gate import BusyGate
 from .handlers import configs, fs, model_db, run
 from .modeldb import ModelCatalog
@@ -34,15 +36,14 @@ from .protocol import (
     M_START,
     M_STATUS,
     M_STOP,
+    M_VERSION,
     error_payload,
     event,
     pack,
+    unpack,
 )
 from .pipeline import resolve_path
 from .runs import RunRegistry
-
-if TYPE_CHECKING:
-    from fastapi import WebSocket
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -51,6 +52,7 @@ Handler = Callable[["Connection", int, dict[str, Any]], Awaitable[None]]
 #: method name -> handler. `echo` is handled inline in `dispatch`: it is the
 #: heartbeat and must never queue behind anything else.
 ROUTES: dict[str, Handler] = {
+    M_VERSION: run.handle_version,
     M_START: run.handle_start,
     M_STOP: run.handle_stop,
     M_STATUS: run.handle_status,
@@ -64,10 +66,23 @@ ROUTES: dict[str, Handler] = {
 }
 
 
-class Connection:
+class Socket(Protocol):
+    """What a connection needs of a `WebSocket`."""
+
+    async def send_bytes(self, data: bytes, /) -> None: ...
+
+    async def send_json(self, data: Any, /) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+S = TypeVar("S", bound=Socket)
+
+
+class Connection(Generic[S]):
     def __init__(
         self,
-        ws: "WebSocket",
+        ws: S,
         gate: BusyGate,
         *,
         root: str | None = None,
@@ -130,13 +145,14 @@ class Connection:
         """
         if self.closed:
             return False
-        payload = None if self.json_frames else pack(message)
+        payload = pack(message)
         async with self._send_lock:
             if self.closed:
                 return False
             try:
-                if payload is None:
-                    await self.ws.send_json(message)
+                if self.json_frames:
+                    # a name that is not UTF-8 breaks JSON too: `pack` has replaced it
+                    await self.ws.send_json(unpack(payload))
                 else:
                     await self.ws.send_bytes(payload)
             except Exception as exc:  # WebSocketDisconnect, ClientDisconnected, OSError
@@ -156,8 +172,8 @@ class Connection:
         if self.closed:
             return
         self.closed = True
+        # `owned` stays: a `stop` the client sent before leaving may still be queued
         self.registry.detach(self)
-        self.owned = None
         logger.info(
             "client detached: run continues%s",
             f" (write failed: {type(exc).__name__})" if exc is not None else "",
@@ -165,6 +181,11 @@ class Connection:
 
     async def reply(self, request_id: int, method: str, d: dict[str, Any] | None = None) -> None:
         await self.send(event(method, request_id, d))
+
+    async def refuse(self, request_id: int, error: RunError, **extra: Any) -> None:
+        """Answer a request with an `error` frame."""
+        payload = error_payload(error.line(), failure=error.payload())
+        await self.reply(request_id, E_ERROR, {**payload, **extra})
 
     # -- run state -------------------------------------------------------
 
@@ -216,8 +237,22 @@ class Connection:
         if method == M_ECHO:
             await self.reply(request_id, E_ECHO, d)
             return
-        handler = ROUTES.get(str(method))
-        if handler is None:
-            await self.reply(request_id, E_ERROR, error_payload(f"unknown method {method!r}"))
-            return
-        await handler(self, request_id, d)
+        # A handler refuses by raising, and the answer goes out under the id of the
+        # request it belongs to: under any other the client waits for its timeout.
+        try:
+            handler = ROUTES.get(str(method))
+            if handler is None:
+                raise RunError(
+                    Code.UNKNOWN_METHOD, f"unknown method {method!r}", method=str(method)
+                )
+            await handler(self, request_id, d)
+        except Exception as exc:
+            error = explain(exc)
+            if error.code is Code.INTERNAL:
+                logger.error("handler failed for %r: %s", method, error, exc_info=exc)
+            else:
+                logger.info("%s refused [%s]: %s", method, error.code.value, error.line())
+            # an older runner sends no `own`, and a client that looks for its run at
+            # a new address asks it what it is doing instead
+            extra = {"own": False} if error.code is Code.UNKNOWN_RUN else {}
+            await self.refuse(request_id, error, **extra)

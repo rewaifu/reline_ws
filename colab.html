@@ -31,6 +31,7 @@
     #reline option:disabled { color:#a3a7b0 }
     @supports (appearance:base-select) {
       #reline select, #reline select::picker(select) { appearance:base-select }
+      #reline select { align-items:center }
       #reline select::picker-icon { display:none }
       #reline select::picker(select) { background:#1b1b1f; color:#e6e7ea; border:1px solid #45454f; border-radius:12px; padding:6px; margin-block:4px; max-height:240px; box-shadow:0 8px 24px #0006; width:anchor-size(width) }
       #reline option:checked { background:#633e41 }
@@ -59,7 +60,7 @@
   <header>
     <div class="identity">
       <div class="brand"><strong>Reline</strong><span class="state">Подключение…</span></div>
-      <div class="node"><span>ID ноды:</span> <code>__NODE_ID__</code></div>
+      <div class="node"><span>ID раннера:</span> <code>__NODE_ID__</code></div>
     </div>
     <div class="actions">
       <button class="language" type="button" lang="en" aria-label="Switch to English">EN</button>
@@ -89,7 +90,7 @@
   const state = get(".state"), select = get("select"), button = get(".controls button");
   const language = get(".language");
   const result = get(".result"), bar = get("progress"), alert = get(".alert");
-  let files = {}, busy = false, pending = false, connected = false, lastRun, stopping;
+  let files = {}, chosen, busy = false, turned = -700, pending = false, connected = false, lastRun, stopping;
   let loaded = false, reconnecting = false, report, error = "";
   const t = (ru, en) => root.lang === "en" ? en : ru;
   const errors = {
@@ -98,14 +99,15 @@
     "Конфиг изменился или слишком большой.": "The config changed or is too large.",
     "Неверный формат конфига.": "Invalid config format.",
     "Файлы конфига не совпадают. Сохраните его в редакторе.": "The config files do not match. Save the config in the editor again.",
-    "запуск уже идёт": "A run is already in progress.",
+    "Обработка уже идёт.": "A run is already in progress.",
+    "Связь прервалась. Если обработка не началась, запустите её снова.": "The connection was lost. If the run did not start, start it again.",
   };
   function translate() {
     language.lang = t("en", "ru");
     language.textContent = language.lang.toUpperCase();
     language.title = t("Switch to English", "Переключить на русский");
     language.setAttribute("aria-label", language.title);
-    get(".node span").textContent = t("ID ноды:", "Node ID:");
+    get(".node span").textContent = t("ID раннера:", "Runner ID:");
     get(".link span").textContent = t("Открыть редактор", "Open editor");
     get(".link").setAttribute("aria-label", t("Открыть веб-редактор в новой вкладке", "Open editor in a new tab"));
     get("label").textContent = t("Конфиг на Google Диске", "Config on Google Drive");
@@ -127,7 +129,7 @@
     state.textContent = connected ? t("Колаб запущен", "Colab is running")
       : reconnecting ? t("Нет связи. Переподключение…", "Disconnected. Reconnecting…") : t("Подключение…", "Connecting…");
     alert.textContent = t(error, errors[error] ?? error);
-    select.disabled = !connected || pending || busy || !select.value;
+    select.disabled = !connected || pending || busy || !Object.keys(files).length;
     button.classList.toggle("stop", busy);
     button.disabled = !connected || pending || (busy ? !lastRun || !!stopping : !files[select.value]?.ready);
     button.querySelector("span").textContent = stopping ? t("Остановка…", "Stopping…") : busy ? t("Остановить", "Stop") : pending ? t("Запуск…", "Starting…") : t("Запустить", "Run");
@@ -141,23 +143,26 @@
     update();
   }
   function renderOptions() {
-    const data = files;
-    const previous = select.value;
-    const keys = Object.keys(data).sort();
+    const keys = Object.keys(files).sort();
+    // never another config by itself: the next click would run it
+    chosen ??= keys[0];
     select.replaceChildren();
-    if (!keys.length) select.add(new Option(t("Нет конфигов", "No configs"), ""));
+    if (!files[chosen]) select.add(new Option(keys.length ? t("Выберите конфиг", "Choose a config") : t("Нет конфигов", "No configs"), ""));
     for (const key of keys) {
-      const name = key === "draft.json" ? t("Текущие настройки", "Current settings") : data[key].name;
-      const option = new Option(name + (data[key].ready ? "" : t(" · проверьте в редакторе", " · check in editor")), key);
-      option.disabled = !data[key].ready;
+      const name = key === "draft.json" ? t("Текущие настройки", "Current settings") : files[key].name;
+      const option = new Option(name + (files[key].ready ? "" : t(" · проверьте в редакторе", " · check in editor")), key);
+      option.disabled = !files[key].ready;
       select.add(option);
     }
-    if (keys.length) select.value = data[previous]?.ready ? previous : keys.find(key => data[key].ready) ?? keys[0];
+    select.value = files[chosen] ? chosen : "";
   }
   function status(data) {
-    busy = data.status === "running";
+    const running = data.status === "running";
+    if (running !== busy) turned = performance.now();
+    busy = running;
     if (!busy || stopping !== data.run_id) stopping = undefined;
-    if (busy || data.result || lastRun) report = data;
+    // the runner forgets a run in five minutes, its outcome stays here
+    if (busy || data.result || (lastRun && !report?.result)) report = data;
     if (data.run_id && data.run_id !== lastRun) error = "";
     lastRun = data.run_id;
     renderResult();
@@ -173,11 +178,19 @@
     } else if (report.status === "idle") {
       result.textContent = t("Нет данных о предыдущем запуске. Проверьте результат на Диске.", "Previous run unavailable. Check Google Drive for results.");
     } else if (report.result) {
-      result.textContent = report.result.ok ? t("Готово. Результат сохранён по пути из конфига.", "Done. Output saved to the path in the config.")
-        : report.result.cancelled ? t("Обработка остановлена", "Processing stopped") : `${t("Ошибка", "Error")}: ${report.result.error}`;
+      const {ok, cancelled, error, warnings = []} = report.result;
+      const beside = warnings.filter(w => w.code === "output_exists").map(w => w.params.result);
+      const broken = warnings.filter(w => ["images_skipped", "images_unreadable"].includes(w.code)).map(w => w.params);
+      const count = broken.reduce((sum, p) => sum + p.count, 0), names = broken.flatMap(p => p.names);
+      result.textContent = !ok && !cancelled ? `${t("Ошибка", "Error")}: ${error}` : [
+        ok ? t("Готово.", "Done.") : t("Обработка остановлена.", "Processing stopped."),
+        count && `${t("Не открылись и пропущены", "Could not be opened and were skipped")} (${count}): ${names.slice(0, 5).join(", ")}${count > 5 ? "…" : "."}`,
+        beside.length ? t("Прошлые результаты остались на месте, папка этого запуска: ", "Earlier results are kept, the folder of this run: ") + beside.join(", ")
+          : ok && t("Результат сохранён по пути из конфига.", "Output saved to the path in the config."),
+      ].filter(Boolean).join(" ");
     }
   }
-  select.onchange = () => { error = ""; update(); };
+  select.onchange = () => { chosen = select.value; error = ""; update(); };
   function connect() {
     const ws = new WebSocket("wss://__HOST__/panel");
     const send = m => ws.send(JSON.stringify({m}));
@@ -191,7 +204,8 @@
       }, 2000);
     };
     button.onclick = () => {
-      if (button.disabled || ws.readyState !== 1) return;
+      // a double click on «Запустить» must not stop the run it started
+      if (button.disabled || ws.readyState !== 1 || performance.now() - turned < 700) return;
       error = "";
       if (busy) {
         stopping = lastRun;
@@ -211,11 +225,13 @@
       if (m === "accepted") { pending = false; status({...d,status:"running"}); }
       if (m === "progress") status({run_id:d.run_id,status:"running",progress:d});
       if (m === "done") status({run_id:d.run_id,result:d});
-      if (m === "error") { pending = false; error = d.message; update(); }
+      if (m === "error") { pending = false; error = ["busy", "already_running"].includes(d.failure?.code) ? "Обработка уже идёт." : d.message; update(); }
     };
     ws.onclose = () => {
       clearInterval(timer);
+      if (pending) error = "Связь прервалась. Если обработка не началась, запустите её снова.";
       connected = pending = false;
+      stopping = undefined;
       reconnecting = true;
       state.className = "state";
       update();

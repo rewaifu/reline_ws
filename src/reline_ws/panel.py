@@ -1,4 +1,4 @@
-"""Colab's read-only preset picker. Only a file from the displayed list can run."""
+"""The read-only preset picker, `/panel`. Only a file from the displayed list can run."""
 
 import asyncio
 import hashlib
@@ -6,8 +6,9 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import WebSocketDisconnect
+from fastapi import WebSocket, WebSocketDisconnect
 
+from .errors import RunError
 from .handlers.configs import MAX_CONFIG_BYTES, pipeline_path
 from .handlers.run import handle_start, handle_status, handle_stop
 from .session import Connection
@@ -70,10 +71,12 @@ def scan(folder: Path, previous: dict) -> dict:
                 }
             except (FileNotFoundError, ValueError, RecursionError):
                 continue
+            except OSError:
+                files[name] = {"name": name, "version": "", "ready": False}
     return files
 
 
-async def serve_panel(conn: Connection, folder: Path) -> None:
+async def serve_panel(conn: Connection[WebSocket], folder: Path) -> None:
     files = {}
     try:
         while not conn.closed:
@@ -107,6 +110,8 @@ async def serve_panel(conn: Connection, folder: Path) -> None:
                         files.pop(name)
                         raise ValueError("Файлы конфига не совпадают. Сохраните его в редакторе.")
                     await handle_start(conn, 1, {"pipeline": data["pipeline"]})
+            except RunError as error:
+                await conn.refuse(0, error)
             except (OSError, ValueError, KeyError) as exc:
                 await conn.reply(0, "error", {"message": str(exc)})
     except (WebSocketDisconnect, ValueError, RuntimeError):

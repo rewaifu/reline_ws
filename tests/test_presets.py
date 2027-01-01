@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from _harness import Checks, finish
+from _harness import Checks, finish, no_access
 
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs
@@ -21,7 +21,7 @@ from reline_ws.panel import scan
 from reline_ws.protocol import E_CONFIG_LIST, E_CONFIG_WRITE, E_ERROR
 from reline_ws.server import watch_loop_lag
 from reline_ws.session import Connection
-from test_session import FakeSocket
+from test_session import FakeSocket, code_of
 
 
 class Records(logging.Handler):
@@ -39,7 +39,7 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await bare.dispatch({"m": "config_list", "id": 1, "d": {}})
     checks.eq("without a presets dir the list says it is disabled", (bare.ws.last["m"], bare.ws.last["d"]), (E_CONFIG_LIST, {"entries": [], "enabled": False}))
     await bare.dispatch({"m": "config_write", "id": 2, "d": {"name": "a.json", "content": "{}"}})
-    checks.eq("…and a write is an error, not a silent no-op", bare.ws.last["m"], E_ERROR)
+    checks.eq("…and a write is an error, not a silent no-op", (bare.ws.last["m"], code_of(bare.ws.last)), (E_ERROR, "presets_off"))
 
     # -- a folder from the deployment, created on the first write ---------------
     folder = os.path.join(tmp, "presets")
@@ -79,6 +79,22 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await conn.dispatch({"m": "config_list", "id": 12, "d": {}})
     checks.eq("a deleted preset is gone from the list", conn.ws.last["d"]["entries"], [])
 
+    # -- a folder that takes no files: it is named, not the writer's temp file ---
+    await conn.dispatch({"m": "config_write", "id": 20, "d": {"name": "kept.json", "content": "{}"}})
+    if no_access(folder):
+        await conn.dispatch({"m": "config_write", "id": 21, "d": {"name": "new.json", "content": "{}"}})
+        failure = conn.ws.last["d"]["failure"]
+        checks.eq("a read-only presets folder is named", (failure["code"], failure["params"]), ("no_permission", {"path": folder}))
+        await conn.dispatch({"m": "config_delete", "id": 22, "d": {"name": "kept.json"}})
+        failure = conn.ws.last["d"]["failure"]
+        checks.eq("…and so is the preset it will not let go", (failure["code"], failure["params"]), ("no_permission", {"path": os.path.join(folder, "kept.json")}))
+    os.chmod(folder, 0o755)
+    os.mkdir(os.path.join(folder, "taken.json"))
+    await conn.dispatch({"m": "config_write", "id": 23, "d": {"name": "taken.json", "content": "{}"}})
+    failure = conn.ws.last["d"]["failure"]
+    checks.eq("a folder in the preset's place is named by the preset", (failure["code"], failure["params"]), ("path_conflict", {"path": os.path.join(folder, "taken.json")}))
+    checks.eq("…and no temp file is left behind", [name for name in os.listdir(folder) if name.endswith(".tmp") and name != ".preset-x.tmp"], [])
+
     directory = Path(folder)
     (directory / "default.json").write_text('{"id":"default","name":"Default","pipeline":{}}')
     checks.eq("the panel ignores stock presets", scan(directory, {}), {})
@@ -89,11 +105,30 @@ async def check_presets(checks: Checks, tmp: str) -> None:
         checks.eq("the editor keeps node state", json.loads((directory / "user-2.json").read_text())["nodes"], preset["nodes"])
         checks.eq("only valid presets have a runnable copy", (directory / "pipelines/user-2.json").exists(), pipeline is not None)
         checks.eq("panel readiness follows validation", scan(directory, {})["user-2.json"]["ready"], pipeline is not None)
+    half = {"id": "user-3", "name": "глава \ud83d", "pipeline": {"nodes": ["\ud83d"]}}
+    await conn.dispatch({"m": "config_write", "id": 21, "d": {"name": "user-3.json", "content": json.dumps(half)}})
+    checks.eq("half an emoji in a name is stored as it came", json.loads((directory / "user-3.json").read_text("utf-8"))["name"], half["name"])
+    checks.true("…and can be run", scan(directory, {})["user-3.json"]["ready"])
+    os.chmod(directory / "user-2.json", 0)
+    if not os.access(directory / "user-2.json", os.R_OK):
+        ready = {name: entry["ready"] for name, entry in scan(directory, {}).items()}
+        checks.eq("a file that cannot be read does not hide the others", ready, {"user-2.json": False, "user-3.json": True})
+    os.chmod(directory / "user-2.json", 0o644)
 
     # -- a relative folder lands under the launch root --------------------------
     rooted = Connection(FakeSocket(), BusyGate(), root=tmp, presets_dir="saved")
     await rooted.dispatch({"m": "config_write", "id": 13, "d": {"name": "r.json", "content": "{}"}})
     checks.true("a relative presets dir goes under --root", os.path.isfile(os.path.join(tmp, "saved", "r.json")))
+
+    # -- a disk that is not mounted: nothing is made in its place ----------------
+    root = os.path.join(tmp, "disk", "root")
+    away = Connection(FakeSocket(), BusyGate(), root=root, presets_dir="saved")
+    for method in ("config_list", "config_read", "config_write", "config_delete"):
+        await away.dispatch({"m": method, "id": 24, "d": {"name": "user-1.json", "content": "{}"}})
+        checks.eq(f"{method} without the disk is refused", (code_of(away.ws.last), os.path.exists(root)), ("drive_not_mounted", False))
+    os.makedirs(root)
+    await away.dispatch({"m": "config_write", "id": 25, "d": {"name": "user-1.json", "content": "{}"}})
+    checks.true("…and the folder is made once the disk is there", os.path.isfile(os.path.join(root, "saved", "user-1.json")))
 
     # -- a start may still name its own folder ----------------------------------
     other = os.path.join(tmp, "other")
@@ -131,9 +166,8 @@ async def check_start_is_off_loop(checks: Checks) -> None:
     try:
         conn = Connection(FakeSocket(), BusyGate())
         # no preprocessors: the job goes straight to `build` (which then refuses a
-        # chain without a reader — what matters here is the thread it ran on)
-        level = {"low_input": 0, "high_input": 255, "low_output": 0, "high_output": 255, "gamma": 1.0}
-        await conn.dispatch({"m": "start", "id": 1, "d": {"pipeline": {"nodes": [{"type": "level", "options": level}]}}})
+        # node it does not know — what matters here is the thread it ran on)
+        await conn.dispatch({"m": "start", "id": 1, "d": {"pipeline": {"nodes": [{"type": "nope", "options": {}}]}}})
         record = conn.registry.current()
         assert record is not None and record.task is not None
         await record.task

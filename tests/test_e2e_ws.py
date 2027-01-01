@@ -172,6 +172,73 @@ async def resume(checks: Checks, tmp: str, endpoint: str, log_path: str) -> None
     written = len(sorted(os.listdir(target)))
     checks.eq("…and the detached batch ran to the end", written, ABANDON_IMAGES)
 
+
+async def repeat(checks: Checks, tmp: str, endpoint: str) -> None:
+    """The link drops between `start` and `accepted`, and the run is over by the time
+    the client is back: its second `start` used to wipe the result and do it all again."""
+    target = os.path.join(tmp, "repeat_out")
+    start = {
+        "pipeline": pipeline(
+            [
+                {"type": "folder_reader", "options": {"path": os.path.join(tmp, "in"), "mode": "rgb", "recursive": False}},
+                {"type": "folder_writer", "options": {"path": target, "format": "png"}},
+            ],
+            [{"type": "cleandir", "options": {"path": target}}],
+        ),
+        "run_id": "e2e-repeat",
+    }
+    ws = await websockets.connect(endpoint, max_size=None)
+    await send(ws, {"m": "start", "id": 60, "d": start})
+    async with websockets.connect(endpoint, max_size=None) as probe:
+        deadline = time.monotonic() + 60
+        while True:
+            await send(probe, {"m": "status", "id": 61, "d": {"run_id": "e2e-repeat"}})
+            status = (await read_frame(probe))["d"].get("status")
+            if status == "done":
+                break
+            assert time.monotonic() < deadline, f"the run did not finish: {status}"
+            await asyncio.sleep(0.05)
+    ws.transport.abort()
+    # not one of ours: a second run would clean it away
+    marker = os.path.join(target, "marker.txt")
+    Path(marker).touch()
+
+    async with websockets.connect(endpoint, max_size=None) as ws:
+        await send(ws, {"m": "start", "id": 62, "d": start})
+        frames = await read_until_done(ws)
+    checks.eq("a repeated start answers with the end of the first run", [(frame["m"], frame["d"]["run_id"]) for frame in frames], [("accepted", "e2e-repeat"), ("done", "e2e-repeat")])
+    checks.eq("…a good one", frames[-1]["d"]["ok"], True)
+    checks.eq("…and leaves the result alone", len(os.listdir(target)), 13)
+
+
+async def no_gpu(checks: Checks, tmp: str, endpoint: str) -> None:
+    """Upscale on a machine without CUDA and without the permission to use the CPU.
+    `reline` says so with a bare `BaseException`: it used to slip through every
+    `except Exception`, so no `done` ever came and every later start was refused as
+    `worker busy` until somebody restarted the server."""
+    source = os.path.join(tmp, "in")
+    nodes = [
+        {"type": "folder_reader", "options": {"path": source, "mode": "rgb", "recursive": False}},
+        {"type": "upscale", "options": {"model": "/models/4x_any.pth", "tiler": "max"}},
+        {"type": "folder_writer", "options": {"path": os.path.join(tmp, "out_gpu"), "format": "png"}},
+    ]
+    async with websockets.connect(endpoint, max_size=None) as ws:
+        await send(ws, {"m": "start", "id": 70, "d": {"pipeline": pipeline(nodes)}})
+        done = (await read_until_done(ws))[-1]["d"]
+        checks.eq("an upscale without CUDA fails instead of hanging", (done["ok"], done["failure"]["code"]), (False, "cuda_unavailable"))
+        checks.eq("…pointing at the node", done["failure"]["at"], {"section": "nodes", "index": 1, "node": "upscale"})
+        checks.eq("…and saying what the runner runs on", done["failure"]["env"]["device"], "cpu")
+
+        await send(ws, {"m": "status", "id": 71, "d": {"run_id": done["run_id"]}})
+        kept = (await read_frame(ws))["d"]
+        checks.eq("a client that comes back later still learns why", (kept["status"], kept["result"]["failure"]["code"]), ("failed", "cuda_unavailable"))
+
+        del nodes[1]
+        await send(ws, {"m": "start", "id": 72, "d": {"pipeline": pipeline(nodes)}})
+        done = (await read_until_done(ws))[-1]["d"]
+        checks.eq("the server is free for the next run", done["ok"], True)
+
+
 async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
     source = os.path.join(tmp, "in")
     target = os.path.join(tmp, "out")
@@ -345,7 +412,7 @@ async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
                             {"type": "level", "options": LEVEL_OPTIONS},
                             {"type": "folder_writer", "options": {"path": os.path.join(tmp, "out2"), "format": "png"}},
                         ],
-                        [{"type": "unarchive", "options": {"path": "pack.zip"}}],
+                        [{"type": "unarchive", "options": {"path": "."}}],
                     ),
                     "root": unpacked,
                 },
@@ -355,7 +422,7 @@ async def scenario(checks: Checks, tmp: str, endpoint: str) -> None:
         progress = [frame for frame in frames if frame["m"] == "progress"]
         unpack_frames = [frame for frame in progress if frame["d"]["stage"] == "unarchive"]
         checks.true("the unpack stage is reported", bool(unpack_frames))
-        checks.eq("…labelled with the archive", unpack_frames[0]["d"]["label"], "pack.zip")
+        checks.eq("…labelled with the archive", unpack_frames[-1]["d"]["label"], "pack.zip")
         checks.true("…and counted", unpack_frames[-1]["d"].get("total", 0) >= 1)
         checks.eq("the unpacked source was removed", os.path.exists(os.path.join(unpacked, "pack.zip")), False)
         checks.eq("the pipeline ran after the unpack", frames[-1]["d"]["ok"], True)
@@ -440,6 +507,12 @@ async def panel(checks: Checks, tmp: str, origin: str) -> None:
         runnable.write_text("{}")
         checks.eq("a mismatched pair cannot run", (await ask("start", file=name, version=version))["m"], "error")
         runnable.write_bytes(original)
+        broken = json.dumps({"id": "user-1", "name": "Broken", "pipeline": {"nodes": "none"}})
+        await send(editor, {"m": "config_write", "id": 3, "d": {"name": "user-1.json", "content": broken}})
+        await read_frame(editor)
+        chosen = (await ask("list"))["d"]["user-1.json"]
+        refusal = await ask("start", file="user-1.json", version=chosen["version"])
+        checks.eq("a config the runner refuses is explained", (refusal["m"], refusal["d"]["failure"]["code"]), ("error", "invalid_config"))
         await ask("list")
         accepted = await ask("start", file=name, version=version)
         checks.eq("panel starts the saved pipeline", accepted["m"], "accepted")
@@ -501,6 +574,8 @@ def main() -> int:
             "RELINE_MODELS_DB_URL": "",
             "RELINE_CACHE_DIR": os.path.join(tmp, "cache"),
             "RELINE_PRESETS_DIR": "presets",
+            # the same machine for everybody: a GPU would change `no_gpu`
+            "CUDA_VISIBLE_DEVICES": "",
         },
         stdout=log_file,
         stderr=subprocess.STDOUT,
@@ -512,6 +587,11 @@ def main() -> int:
             raise AssertionError(f"server did not start on port {port}:\n{read_log(log_path)}")
         checks.ok("the server answers on the endpoint")
         asyncio.run(scenario(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        asyncio.run(no_gpu(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        asyncio.run(repeat(checks, tmp, f"ws://127.0.0.1:{port}/run"))
+        log = read_log(log_path)
+        checks.true("a failed run is in the log with its code and place", "[cuda_unavailable]" in log and "nodes[1] upscale" in log)
+        checks.true("…next to what the machine runs", "runs on version " in log)
         asyncio.run(panel(checks, tmp, f"ws://127.0.0.1:{port}"))
         # Deployment probes, the ones a 502 hunt needs: `/health` proves the
         # origin is alive, and a plain GET on `/run` is 404 because the route
@@ -521,6 +601,7 @@ def main() -> int:
             checks.eq("health answers 200", health.status_code, 200)
             checks.eq("…with the version", health.json()["ok"], True)
             checks.eq("…and the launch root it reads from", health.json()["root"], os.path.join(tmp, "base"))
+            checks.eq("…and what it runs on", {"python", "torch", "reline", "device"} <= health.json()["env"].keys(), True)
             checks.eq("…including a relative models folder", health.json()["models"], os.path.join(tmp, "base", "weights"))
             checks.eq("…and the presets folder under the same root", health.json()["presets"], os.path.join(tmp, "base", "presets"))
             # the page reads /health from another origin: without CORS it could not
@@ -536,7 +617,7 @@ def main() -> int:
         time.sleep(0.5)
         tail = read_log(log_path)[marker:]
         checks.true("a vanished client is logged as detached", "client detached" in tail)
-        checks.eq("…never as a pipeline error", "pipeline error" in tail, False)
+        checks.eq("…never as a failed run", " failed after " in tail, False)
     finally:
         server.terminate()
         try:

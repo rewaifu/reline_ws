@@ -16,8 +16,11 @@ MODULES = [
     "test_preprocess",
     "test_postprocess",
     "test_session",
+    "test_errors",
     "test_modeldb",
     "test_presets",
+    "test_refused",
+    "test_outputs",
     "test_e2e_ws",
 ]
 

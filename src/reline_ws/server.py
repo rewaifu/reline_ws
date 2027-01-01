@@ -1,4 +1,4 @@
-"""FastAPI application: `/run` (MessagePack) and the Colab picker `/panel` (JSON).
+"""FastAPI application: `/run` (MessagePack) and the preset picker `/panel` (JSON).
 
 Everything protocol-shaped lives next door: `protocol.py` (frames),
 `session.py` (routing and per-connection state), `handlers/` (methods),
@@ -20,11 +20,13 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__, patches
+from .environment import environment
+from .errors import Code, RunError
 from .gate import BusyGate
 from .modeldb import CACHE_NAME, DEFAULT_URL, ModelCatalog, default_cache_dir
-from .pipeline import resolve_path
 from .panel import serve_panel
-from .protocol import E_ERROR, FrameError, error_payload, unpack
+from .pipeline import resolve_path
+from .protocol import FrameError, unpack
 from .runs import RunRegistry
 from .session import Connection
 
@@ -52,6 +54,12 @@ async def watch_loop_lag(*, interval: float = 1.0, threshold: float = 3.0) -> No
                 lag,
             )
         last = now
+
+
+async def log_environment() -> None:
+    """The first line anyone reading a user's log needs."""
+    env = await asyncio.to_thread(environment)
+    logger.info("runs on %s", ", ".join(f"{name} {value}" for name, value in env.items()))
 
 
 def create_app(
@@ -99,11 +107,14 @@ def create_app(
         catalog.load_cache()
         refreshing = asyncio.create_task(catalog.refresh())
         watching = asyncio.create_task(watch_loop_lag())
+        # asking for the device can take a second: done here, `/health` finds it ready
+        describing = asyncio.create_task(log_environment())
         try:
             yield
         finally:
             refreshing.cancel()
             watching.cancel()
+            describing.cancel()
 
     app = FastAPI(title="reline_ws", version=__version__, lifespan=lifespan)
     # `/health` is read by the UI straight from the browser (is the link up, is a
@@ -146,7 +157,8 @@ def create_app(
         The path bases are part of the answer: "which folder does this
         deployment read from" is the first question when a run finds nothing.
         `run_id` names the run in flight, so a client that lost its socket
-        can re-attach instead of guessing.
+        can re-attach instead of guessing. `env` is what this machine runs:
+        versions, and whether there is a GPU at all.
         """
         return {
             "ok": True,
@@ -156,7 +168,8 @@ def create_app(
             "models": default_models,
             "model_db": catalog.describe(),
             "presets": default_presets,
-            "run_id": registry.current().run_id if registry.current() is not None else None,
+            "run_id": current.run_id if (current := registry.current()) is not None else None,
+            "env": await asyncio.to_thread(environment),
         }
 
     @app.websocket("/panel")
@@ -192,13 +205,16 @@ def create_app(
                 try:
                     message = unpack(frame)
                 except FrameError as exc:
-                    await conn.reply(0, E_ERROR, error_payload(f"invalid msgpack frame: {exc}"))
+                    # no id in it to answer under
+                    reason = str(exc)
+                    await conn.refuse(
+                        0,
+                        RunError(
+                            Code.INVALID_FRAME, f"invalid msgpack frame: {reason}", reason=reason
+                        ),
+                    )
                     continue
-                try:
-                    await conn.dispatch(message)
-                except Exception:
-                    logger.exception("handler failed for %r", message.get("m"))
-                    await conn.reply(0, E_ERROR, error_payload("internal error"))
+                await conn.dispatch(message)
         except Exception:
             logger.exception("ws handler error")
         finally:

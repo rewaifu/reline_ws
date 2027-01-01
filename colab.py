@@ -9,15 +9,15 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from google.colab import drive, output, userdata
-from IPython.display import HTML, display
+from google.colab import drive, output, userdata  # pyright: ignore[reportMissingImports]
+from IPython.display import HTML, display  # pyright: ignore[reportMissingImports]
 
 
 def supervise(commands):
     """Keep the same public address across restarts. Never replay a run."""
     children = {}
     delay = {key: 1 for key in commands}
-    retry = {key: 0 for key in commands}
+    retry = {key: 0.0 for key in commands}
     started = {}
     try:
         while True:

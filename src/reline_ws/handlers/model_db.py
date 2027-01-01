@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from ..errors import Code, RunError
 from ..modeldb import ModelDbError
-from ..protocol import E_ERROR, E_MODELS, error_payload
+from ..protocol import E_MODELS
 
 if TYPE_CHECKING:
     from ..session import Connection
@@ -22,11 +23,15 @@ if TYPE_CHECKING:
 async def handle_models(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
     catalog = conn.model_db
     if catalog is None:
-        await conn.reply(request_id, E_ERROR, error_payload("model database is not configured"))
-        return
+        raise _unavailable("it is not configured")
     try:
         answer = await catalog.snapshot(refresh=d.get("refresh") is True)
     except ModelDbError as exc:
-        await conn.reply(request_id, E_ERROR, error_payload(f"model database unavailable: {exc}"))
-        return
+        raise _unavailable(str(exc)) from exc
     await conn.reply(request_id, E_MODELS, answer)
+
+
+def _unavailable(reason: str) -> RunError:
+    return RunError(
+        Code.MODELS_UNAVAILABLE, f"model database unavailable: {reason}", reason=reason
+    )

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -814,6 +814,21 @@ wheels = [
 ]
 
 [[package]]
+name = "pepe-hyst"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/4b/d56b04fc66659aaa914f9a7a6755736df5affd13f223ebc8a2228f77fa4f/pepe_hyst-0.1.0.tar.gz", hash = "sha256:6220b158cd98ab861c3bd35757e70f230e0db2182948b5c4524c71c5b47c2eb3", size = 8032, upload-time = "2026-10-04T16:43:14.202Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6e/e0/607862ce06d5ed2b03c2bf1aedc2dc97354570e57902f282595adefba71e/pepe_hyst-0.1.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:3ecac1befcfe44efa054a92cc83bf6f01cce83e8645b6195114a72ea6e5cd9fc", size = 251519, upload-time = "2026-10-04T16:43:04.249Z" },
+    { url = "https://files.pythonhosted.org/packages/50/dd/176caec3d925c2b5ef162989d91b6941ae65f39276399dc01298535a0b7e/pepe_hyst-0.1.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:55e87c41b0741179007aca06c904c1b4483ba139a38a1b87b5cf0b5b154e8402", size = 243684, upload-time = "2026-10-04T16:43:05.782Z" },
+    { url = "https://files.pythonhosted.org/packages/45/55/3d8fb277028326fc3251d9055329f8fd373f56cf44d8d8d7c2adb990c665/pepe_hyst-0.1.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:db6714c1e6e3d2c1d4802cbe1e198413f6cf7da9743d00075042090affc72d94", size = 262417, upload-time = "2026-10-04T16:43:07.087Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/56/87e5bce350fd8b5176fdfc7b68e3a9eb61b027ae2f1a33f41436a97ed9c7/pepe_hyst-0.1.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:730d47351588faf401b4d70c95a2af6534318bef879fcea5320f81d325b72c4e", size = 263923, upload-time = "2026-10-04T16:43:09.203Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/58/a9132671e52b25394aa349ade3edc442c55dc994532f91418082c596e0ca/pepe_hyst-0.1.0-cp310-abi3-manylinux_2_5_i686.manylinux1_i686.whl", hash = "sha256:cc6118237ec0d0879877011935e2fd5ae9134c63a89b1c6d53ff86153a8e07f6", size = 281486, upload-time = "2026-10-04T16:43:10.62Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/d4/a5140e5b8f41975982d96169e1ba1849dd4b88d7777b120aa1304bcadcbc/pepe_hyst-0.1.0-cp310-abi3-win32.whl", hash = "sha256:72de8b9c2da24a6824027f15097190caf2c5acf7dfd947e0cf6a231c7f1c6cd6", size = 144019, upload-time = "2026-10-04T16:43:11.986Z" },
+    { url = "https://files.pythonhosted.org/packages/09/83/7d422afdfa09048af6d32efcf55d6f490645b570093627d4a9ea79322d68/pepe_hyst-0.1.0-cp310-abi3-win_amd64.whl", hash = "sha256:eef48b3e44425f14395cc8781976778f8d06a0548e6b091ada21164db4492d17", size = 153157, upload-time = "2026-10-04T16:43:13.128Z" },
+]
+
+[[package]]
 name = "pepedpid"
 version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
@@ -833,20 +848,20 @@ wheels = [
 
 [[package]]
 name = "pepeline"
-version = "1.2.3"
+version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/e0/ebcebfd6372b00a14e9778e53c09d534ca89dfcab9308c6238d2e58a6224/pepeline-1.2.3.tar.gz", hash = "sha256:a70b013eb53832fe9d1192ec91bed67d4ed0c627de790a81942bb9462034c195", size = 82281, upload-time = "2026-02-07T10:26:25.02Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/c8/3af826c9e24ca4261e720dee2f44fd174d28a484eb67979060a3c951e820/pepeline-1.4.0.tar.gz", hash = "sha256:0cd21a46156329901b81c829365840335362f0a5898e2d05955a258d0855fcad", size = 93091, upload-time = "2026-10-09T23:32:08.378Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/cb/00719747ab53ea30c00127e00a4332e61f2b17457438025719e8a8595480/pepeline-1.2.3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:dabf0e3952687e48f392b42789b199e1be73d221762bdbb8ded64163622f3afc", size = 3697265, upload-time = "2026-02-07T10:26:11.242Z" },
-    { url = "https://files.pythonhosted.org/packages/07/42/f86449e03f96cdaf01bd734f7af555c1d037e169496119896d3b12ccac09/pepeline-1.2.3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:0f60c17e690bd5cc21b506b5be05dfe941d29b63091d04c78929a6268e1ebbe8", size = 3298312, upload-time = "2026-02-07T10:26:13.102Z" },
-    { url = "https://files.pythonhosted.org/packages/d8/5d/dd1a2f515798f20b76d86681d894c444ed708da51fc64fa9cec9643e717d/pepeline-1.2.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:db2e289d5efe5149a270f8c42d5434e4b96022b8869efd1ee10fd5fd50b06a84", size = 3379597, upload-time = "2026-02-07T10:26:15.037Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/d6/e9c7ec1ca912274edd1d3dba6be02ace664c5a008b995b2c984ad9704f1c/pepeline-1.2.3-cp310-abi3-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:9f1f36b567552b120ea51a934654f6ab448216d09ede196db4a1d3f47ad43ff8", size = 3578960, upload-time = "2026-02-07T10:26:16.697Z" },
-    { url = "https://files.pythonhosted.org/packages/d0/cb/d0d60974165b2c7e27027f6e5826601d5378a14ce5798809d0f5d49b6eb6/pepeline-1.2.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:dcadccd3978af70bcc2d55523b45554c96c37c25685343ca3daa005ecf1b458c", size = 3869603, upload-time = "2026-02-07T10:26:18.741Z" },
-    { url = "https://files.pythonhosted.org/packages/ec/45/0123f05875b6ae81901b8c10232d48eeb7d0274c79ba7ea3f9134c11130d/pepeline-1.2.3-cp310-abi3-win32.whl", hash = "sha256:31a194b8e8bad37527a83b2e3e9f15dd0173a75eaa42d8fea4d58827bb455e69", size = 3082923, upload-time = "2026-02-07T10:26:21.215Z" },
-    { url = "https://files.pythonhosted.org/packages/04/f1/2fbf5f67222220b9ef6779e41e9803b13ab5f4fb0fbc1648708d2d48c33f/pepeline-1.2.3-cp310-abi3-win_amd64.whl", hash = "sha256:20e7ef29adf0646d03d9d10b228e665c86622d8067e77ced2b1edf85fdca1939", size = 3772245, upload-time = "2026-02-07T10:26:23.265Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/fa/4273fa914ab1106042b43668c8e22501eadc2f9dbd875411f216d6428f62/pepeline-1.4.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:2021b1993a304e1206e9e057757729977cb7951bb7ac827b4c078d02e34ef617", size = 3895047, upload-time = "2026-10-09T23:31:56.899Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/e6/b30649bc670c0bf57a10543d78674206c590a59f6fb7fe1595d1fdfc66f5/pepeline-1.4.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:6792fc0e3e52e51e610fe2677e0c4b3695029b8c94ace5c0a4bbad0ef3279719", size = 3515468, upload-time = "2026-10-09T23:31:58.642Z" },
+    { url = "https://files.pythonhosted.org/packages/36/8f/42d753edacfefafa40744118187372f47f514cea0dfc812ef93dcf41823d/pepeline-1.4.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:5a45f9858915420f3adf82e7fa6eac57bd30dc8974ac41cfb98a4ff1e0a3c8fd", size = 3593101, upload-time = "2026-10-09T23:32:00.219Z" },
+    { url = "https://files.pythonhosted.org/packages/92/cd/029ca4c9bbba61d3729886aa677d25fa297af7d3b069a06098216ca7855f/pepeline-1.4.0-cp310-abi3-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:3c3c3fe1dbeaf52fe5df9fa844018e177de447087a5aec34d0171475412388b2", size = 3873098, upload-time = "2026-10-09T23:32:01.838Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/af/d187f7f5dcccea01bf96db9738ebbd407d5370b7b9edeaea30d32c0549ce/pepeline-1.4.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:b84618e2a7441b950f33afbc2e5078dbbacbbffeacac404a8c7702c4a4842cad", size = 4092826, upload-time = "2026-10-09T23:32:03.689Z" },
+    { url = "https://files.pythonhosted.org/packages/41/87/498ec761b99bbc1fc8af3613370687625edfc97d1ccadf87c393682b2b13/pepeline-1.4.0-cp310-abi3-win32.whl", hash = "sha256:0d2d5e925a8aacfaf4ad651da572a3680b76f0c7092d78b09e0b257c75f00698", size = 3331824, upload-time = "2026-10-09T23:32:05.302Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/e6/634cd832ac1b6d2742d2f92c2315c5b750ac82b45786a9c8f64aeca856d5/pepeline-1.4.0-cp310-abi3-win_amd64.whl", hash = "sha256:709d373180547401ec96ecb277256b6d11e6e9d22c755441dcae6ab4fcba5de3", size = 3952481, upload-time = "2026-10-09T23:32:06.881Z" },
 ]
 
 [[package]]
@@ -1042,11 +1057,12 @@ wheels = [
 
 [[package]]
 name = "reline"
-version = "1.4.4"
+version = "1.5.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opencv-python-headless" },
     { name = "orjson" },
+    { name = "pepe-hyst" },
     { name = "pepedpid" },
     { name = "pepeline" },
     { name = "resr" },
@@ -1054,20 +1070,22 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/7f/d4cb31e1250e13a0b66ec8773ba2f1821f99efa494bbe6aa2cdf01839f98/reline-1.4.4.tar.gz", hash = "sha256:4c559b5a9e4e2973bdf22ab966451a832d5ce7f719ad236536e9c0d807251dd7", size = 60888, upload-time = "2026-02-21T20:37:09.265Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/29/57882cb72015cf8112464a8551cc515626690d18136d49d881634c17c1ef/reline-1.5.3.tar.gz", hash = "sha256:b8de346c8d21ee27690f28188b1f686673abef426d536a5130cf2604cf151489", size = 61267, upload-time = "2026-10-10T01:03:51.435Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/82/7f/f7835befaa65e07f16313961806dd06bb306e2584a6146984d97e42c781f/reline-1.4.4-py3-none-any.whl", hash = "sha256:3c5a9aaaf45a950af54f8d016a02e447b7085967ef8402dfab4ef03f8020b3e8", size = 20393, upload-time = "2026-02-21T20:37:10.006Z" },
+    { url = "https://files.pythonhosted.org/packages/92/ba/56cb7c6ab9896f5b4e64417442a19bece1f681bf50f3e029c0ecf068bf7d/reline-1.5.3-py3-none-any.whl", hash = "sha256:22ec1e663aded27f5ef83454ad1eb142457c543bfd729a4d39e0c572d1131174", size = 22818, upload-time = "2026-10-10T01:03:50.493Z" },
 ]
 
 [[package]]
 name = "reline-websocet"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "msgpack" },
     { name = "patool" },
+    { name = "pepeline" },
     { name = "reline" },
+    { name = "resr" },
     { name = "uvicorn" },
 ]
 
@@ -1076,22 +1094,24 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "msgpack", specifier = ">=1.2.2" },
     { name = "patool", specifier = ">=4.1.0" },
-    { name = "reline", specifier = ">=1.4.0" },
+    { name = "pepeline", specifier = ">=1.4.0" },
+    { name = "reline", specifier = ">=1.5.3" },
+    { name = "resr", specifier = ">=1.1.1" },
     { name = "uvicorn", specifier = ">=0.40.0" },
 ]
 
 [[package]]
 name = "resr"
-version = "1.1.0"
+version = "1.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opencv-python-headless" },
     { name = "pepeline" },
     { name = "torch" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/92/ea39ab51e66fcb09900788e5c598ad799eab41e004d3066e38dac479fcd8/resr-1.1.0.tar.gz", hash = "sha256:b9cdf12c7336b0b302fb3ff28a54991222e29e6342b219db8ac3995930858c61", size = 45288, upload-time = "2025-10-25T18:40:30.451Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/7c/0ee94f75074f1a2ab8c0736d8eaacb72b68f88760231ba7d5aed37856bc0/resr-1.1.1.tar.gz", hash = "sha256:237bfe079bba80be016033e04f9f4ef55389a244f2b483c41a95ce8ca8c69cfd", size = 60539, upload-time = "2026-12-27T01:39:51.364Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d5/6a/99fff141a193668311e9645622c2c46eeaebb5f919eec82ab994da9db17b/resr-1.1.0-py3-none-any.whl", hash = "sha256:47a42a1b800661c988317f88e8c61d46d2060e37c834f8ab7c9875cdf1ad2b86", size = 7320, upload-time = "2025-10-25T18:40:29.698Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/35/89b28b1d48b98100c17a3466a2c110ced38715a527e3b74170d1eabac11c/resr-1.1.1-py3-none-any.whl", hash = "sha256:ea38def15bab261cc8ac5fa6a76e55edd18a7685bf169a2073477d685dd4d7fd", size = 7408, upload-time = "2026-12-27T01:39:50.412Z" },
 ]
 
 [[package]]

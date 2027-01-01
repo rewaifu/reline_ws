@@ -31,9 +31,9 @@ from typing import Any, Collection
 from ..errors import MAX_FILES, Code, RunError, abandon, in_worker
 from ..pipeline import (
     PATH_PREPROCESSORS,
-    PICTURE_EXTENSIONS,
     check_source,
     holds,
+    is_picture,
     place_of,
     resolve_path,
     visible_files,
@@ -160,11 +160,7 @@ def _run_cleandir(state: StepState, target: str) -> None:
     if not os.path.isdir(target):
         state.done = 1
         return
-    others = [
-        path
-        for path in visible_files(target)
-        if os.path.splitext(path)[1].lower() not in PICTURE_EXTENSIONS
-    ]
+    others = [path for path in visible_files(target) if not is_picture(path)]
     left = 0
     state.changes_files = True
     for entry in os.listdir(target):

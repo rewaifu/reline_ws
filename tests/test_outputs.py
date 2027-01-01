@@ -204,6 +204,7 @@ async def check_names(checks: Checks, tmp: str) -> None:
         return [
             (os.path.relpath(item["params"]["path"], root), os.path.relpath(item["params"]["result"], root), item["at"]["index"])
             for item in warnings
+            if item["code"] == "output_exists"
         ]
 
     os.makedirs(os.path.join(root, "raws", "output", "psd"))

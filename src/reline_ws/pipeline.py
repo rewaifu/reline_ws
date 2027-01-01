@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from typing import Any, cast
 
+from pepeline import ImgColor
 from reline.nodes import (
     INTERNAL_REGISTRY,
     FileReaderNode,
@@ -74,6 +75,7 @@ STAGING = ".reline.part"
 #: pictures by name, readable here or not (`pepeline` knows no HEIC, AVIF, TGA…)
 PICTURE_EXTENSIONS = frozenset(
     (*READABLE_EXTENSIONS, ".avif", ".heic", ".heif", ".jp2", ".jxl", ".tga")
+    + (".apng", ".dib", ".exr", ".hdr", ".jif", ".pbm", ".pgm", ".pjp", ".pjpeg", ".pnm", ".ppm")
 )
 
 #: what Windows keeps in a folder; other systems start such names with a dot
@@ -165,10 +167,24 @@ def is_result(folder: str, outputs: Collection[str]) -> bool:
     return False
 
 
+def is_picture(path: str) -> bool:
+    """By the name alone. `._001.png` is what macOS keeps next to `001.png` on a disk of
+    another system."""
+    name = os.path.basename(path)
+    return os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS and not name.startswith("._")
+
+
+def is_visible(path: str) -> bool:
+    """Of a path relative to the folder: nothing on the way to the file is hidden either."""
+    *folders, name = path.split(os.sep)
+    hidden = name.startswith(".") or any(folder.startswith(SYSTEM_FOLDERS) for folder in folders)
+    return not hidden and name.lower() not in SYSTEM_FILES
+
+
 def visible_files(folder: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[str]:
     for path, folders, names in os.walk(folder, onerror=onerror):
         for name in names:
-            if not name.startswith(".") and name.lower() not in SYSTEM_FILES:
+            if is_visible(name):
                 yield os.path.join(path, name)
         folders[:] = [name for name in folders if not name.startswith(".")]
 
@@ -435,15 +451,15 @@ def check_input(nodes: list[dict], cleaned: list[str], cancel_event: asyncio.Eve
                 raise TypeError("path must be a string")
             to_come = doomed(step.path) or not os.path.exists(step.path)
             images = [] if to_come else step.node.single_process(None)
-            if isinstance(images, ImageIterator):
-                paths = [path for path in images.image_paths if not doomed(os.path.dirname(path))]
-                paths.sort(key=lambda path: not path.lower().endswith(IMAGE_EXTENSIONS))
-                images = ImageIterator(paths, images.dir_path, images.mode)
+            if isinstance(images, Pages):
+                files = [path for path in images.files if not doomed(os.path.dirname(path))]
+                files.sort(key=lambda path: not path.lower().endswith(IMAGE_EXTENSIONS))
+                images = Pages(files, images.dir_path, images.mode)
             feed = iter(images)
             for _ in range(len(images)):
                 if cancel_event.is_set() or next(feed, None) is not None:
                     return
-        empty.append(nothing_read(step, unreadable_files(images)))
+        empty.append(nothing_read(step, images))
     if empty and not cancel_event.is_set():
         raise empty[0]
 
@@ -560,6 +576,16 @@ SYSTEM_FOLDERS = (".", "lost+found", "System Volume Information", "$RECYCLE.BIN"
 
 class Pages(ImageIterator):
     """The images of a folder, each under a name of its own."""
+
+    def __init__(self, files: list[str], dir_path: str, mode: ImgColor) -> None:
+        super().__init__([path for path in files if is_picture(path)], dir_path, mode)
+        self.files = files
+
+    @cached_property
+    def others(self) -> list[str]:
+        """The other files a person sees in the folder."""
+        others = [os.path.relpath(path, self.dir_path) for path in self.files if not is_picture(path)]
+        return sorted(filter(is_visible, others), key=natural_key)
 
     @cached_property
     def names(self) -> dict[str, str]:
@@ -913,9 +939,9 @@ class PipelineWs:
             chain = self.steps[index + 1 : end]
 
             if isinstance(data, Pages):
-                problem = pages_same_name(step, data)
-                if problem is not None:
-                    await tracker.warn(problem)
+                for problem in (files_skipped(step, data), pages_same_name(step, data)):
+                    if problem is not None:
+                        await tracker.warn(problem)
 
             if chain:
                 finished = await self._run_chain_group(
@@ -924,12 +950,11 @@ class PipelineWs:
                 if not finished:
                     return False
 
-            unread = unreadable_files(data)
-            if len(unread) >= total:
-                empty.append(nothing_read(step, unread))
+            lost = unreadable_files(data)
+            if len(lost) >= total:
+                empty.append(nothing_read(step, data))
                 index = end
                 continue
-            lost = pictures(unread)
             if lost:
                 await tracker.warn(images_skipped(step, lost, total))
 
@@ -997,23 +1022,10 @@ class PipelineWs:
         return not cancel_event.is_set()
 
 
-def pictures(files: list[str]) -> list[str]:
-    """The files a person would call pictures, in the order a person expects. A
-    skipped `.heic` is a page gone missing; a skipped `Thumbs.db` is nothing to report,
-    nor is `._001.png`, which macOS keeps next to `001.png` on a disk of another system."""
-    found = [
-        name
-        for name in files
-        if os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS
-        and not os.path.basename(name).startswith("._")
-    ]
-    return sorted(found, key=natural_key)
-
-
-def nothing_read(step: PlanStep, unread: list[str]) -> RunError:
+def nothing_read(step: PlanStep, data: object) -> RunError:
     """Why a reader fed the chain no image at all."""
     path = step.path or step.label
-    lost = pictures(unread)
+    lost = unreadable_files(data)
     if lost:
         error = RunError(
             Code.IMAGES_UNREADABLE,
@@ -1023,9 +1035,23 @@ def nothing_read(step: PlanStep, unread: list[str]) -> RunError:
             names=lost[:MAX_NAMES],
         )
     else:
-        error = RunError(
-            Code.NO_IMAGES, f"no images found in: {path}", path=path, files=len(unread)
-        )
+        files = len(data.others) if isinstance(data, Pages) else 0
+        error = RunError(Code.NO_IMAGES, f"no images found in: {path}", path=path, files=files)
+    error.at = step.at
+    return error
+
+
+def files_skipped(step: PlanStep, data: Pages) -> RunError | None:
+    """The files of a folder that are not images: they are not even opened."""
+    if not data.others:
+        return None
+    error = RunError(
+        Code.FILES_SKIPPED,
+        f"{len(data.others)} files in {step.path} are not images and will be skipped",
+        path=step.path,
+        count=len(data.others),
+        names=data.others[:MAX_FILES],
+    )
     error.at = step.at
     return error
 
@@ -1033,7 +1059,7 @@ def nothing_read(step: PlanStep, unread: list[str]) -> RunError:
 def pages_same_name(step: PlanStep, data: Pages) -> RunError | None:
     """The pages that are saved with a double extension."""
     kept = [path for path, name in data.names.items() if name == path and is_readable(path)]
-    names = pictures([os.path.relpath(path, data.dir_path) for path in kept])
+    names = sorted((os.path.relpath(path, data.dir_path) for path in kept), key=natural_key)
     if not names:
         return None
     error = RunError(
@@ -1051,7 +1077,7 @@ def images_skipped(step: PlanStep, lost: list[str], total: int) -> RunError:
     """Some pictures of a folder could not be read: the result misses pages."""
     error = RunError(
         Code.IMAGES_SKIPPED,
-        f"{len(lost)} of {total} files could not be read and were skipped",
+        f"{len(lost)} of {total} images could not be read and were skipped",
         path=step.path,
         count=len(lost),
         names=lost[:MAX_FILES],

@@ -332,6 +332,10 @@ Findings of the review that shaped the code:
   missing on the runner finished with zero images and a green `done`. The
   folder is checked at the start and after unpacking (it may come out of an
   archive) and the error carries the resolved path.
+* **Only files with the extension of an image are read.** Upstream tries every file of
+  the folder: one page with three text files was counted as "0 / 4", and a large archive
+  next to the pages was read as a whole only to be given up. The other files are named in
+  a `files_skipped` warning.
 * **Zero images is a failure.** If every reader of a pipeline comes up empty —
   no files, or none that can be read — the run ends with `no_images` or
   `images_unreadable` instead of a success over nothing.

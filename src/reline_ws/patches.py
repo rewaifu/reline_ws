@@ -30,6 +30,7 @@ from reline.static import ImageFile
 from resr.tiling import MaxTileSize
 
 from .errors import Code, RunError, explain
+from .postprocess import natural_key
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -91,4 +92,4 @@ def apply() -> bool:
 
 def unreadable_files(images: object) -> list[str]:
     """Files a folder reader could not decode so far, relative to its folder."""
-    return list(getattr(images, _UNREADABLE, ()))
+    return sorted(getattr(images, _UNREADABLE, ()), key=natural_key)

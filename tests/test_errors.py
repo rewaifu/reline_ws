@@ -393,14 +393,35 @@ async def check_same_names(checks: Checks, tmp: str) -> None:
     everything["options"]["recursive"] = True
     failing = {"type": "halftone", "options": {**HALFTONE, "dot_size": 0}}
     done = await run({"nodes": [everything, failing, writer(out)]})
-    checks.eq("the namesakes are told before the first page", [item["code"] for item in done["warnings"]], ["pages_same_name"])
-    told, skipped = (await run({"nodes": [everything, writer(out)]}))["warnings"]
+    checks.eq("the namesakes are told before the first page", [item["code"] for item in done["warnings"]], ["files_skipped", "pages_same_name"])
+    _, told, skipped = (await run({"nodes": [everything, writer(out)]}))["warnings"]
     names = ["1.jpg", "1.png", "10.jpg", "10.png", "ch1/2.jpg", "ch1/2.psd"]
     want = {"code": "pages_same_name", "params": {"path": raws, "count": 6, "names": names}, "at": {"section": "nodes", "index": 0, "node": "folder_reader"}}
     checks.eq("pages of one name are told", told, want)
     made = {os.path.relpath(os.path.join(folder, name), out) for folder, _, files in os.walk(out) for name in files}
     checks.eq("…and all of them are kept", made, {f"{name}.png" for name in names} | {"3.png", "ch2/2.png"})
     checks.eq("a broken page is named whatever its extension", skipped["params"]["names"], ["3.heic", "4.jfif", "5.jpe"])
+
+
+async def check_only_images(checks: Checks, tmp: str) -> None:
+    raws, out = os.path.join(tmp, "only_in"), os.path.join(tmp, "only_out")
+    for name in ("1.PNG", "2.png", "ch1/3.png", ".cache/4.png"):
+        make_image(os.path.join(raws, name))
+    os.rename(os.path.join(raws, "2.png"), os.path.join(raws, "2"))
+    others = ["2", "10.txt", "ch1.zip", "ch1/credits.txt"]
+    os.mkdir(os.path.join(raws, "$RECYCLE.BIN"))
+    for name in (*others[1:], "Thumbs.db", ".DS_Store", "._1.png", ".cache/notes.txt", "$RECYCLE.BIN/5.txt"):
+        open(os.path.join(raws, name), "wb").close()
+    everything = reader(raws)
+    everything["options"]["recursive"] = True
+    done = await run({"nodes": [everything, writer(out)]})
+    want = {"code": "files_skipped", "params": {"path": raws, "count": 4, "names": others}, "at": {"section": "nodes", "index": 0, "node": "folder_reader"}}
+    checks.eq("files without the extension of an image are told", done["warnings"], [want])
+    made = {os.path.relpath(os.path.join(folder, name), out) for folder, _, files in os.walk(out) for name in files}
+    checks.eq("…and left out", made, {"1.png", "ch1/3.png", ".cache/4.png"})
+    failing = {"type": "halftone", "options": {**HALFTONE, "dot_size": 0}}
+    done = await run({"nodes": [everything, failing, writer(out)]})
+    checks.eq("…also of the count", done["failure"]["at"]["total"], 3)
 
 
 async def check_archive_beside(checks: Checks, tmp: str) -> None:
@@ -690,6 +711,7 @@ def main() -> int:
         asyncio.run(check_lost_folders(checks, tmp))
         asyncio.run(check_psd(checks, tmp))
         asyncio.run(check_same_names(checks, tmp))
+        asyncio.run(check_only_images(checks, tmp))
         asyncio.run(check_archive_beside(checks, tmp))
         check_models(checks, tmp)
         check_downloads(checks, tmp)

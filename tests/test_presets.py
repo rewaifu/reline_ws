@@ -109,6 +109,11 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await conn.dispatch({"m": "config_write", "id": 21, "d": {"name": "user-3.json", "content": json.dumps(half)}})
     checks.eq("half an emoji in a name is stored as it came", json.loads((directory / "user-3.json").read_text("utf-8"))["name"], half["name"])
     checks.true("…and can be run", scan(directory, {})["user-3.json"]["ready"])
+    os.chmod(directory / "user-2.json", 0)
+    if not os.access(directory / "user-2.json", os.R_OK):
+        ready = {name: entry["ready"] for name, entry in scan(directory, {}).items()}
+        checks.eq("a file that cannot be read does not hide the others", ready, {"user-2.json": False, "user-3.json": True})
+    os.chmod(directory / "user-2.json", 0o644)
 
     # -- a relative folder lands under the launch root --------------------------
     rooted = Connection(FakeSocket(), BusyGate(), root=tmp, presets_dir="saved")

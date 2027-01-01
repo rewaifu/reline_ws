@@ -71,6 +71,8 @@ def scan(folder: Path, previous: dict) -> dict:
                 }
             except (FileNotFoundError, ValueError, RecursionError):
                 continue
+            except OSError:
+                files[name] = {"name": name, "version": "", "ready": False}
     return files
 
 

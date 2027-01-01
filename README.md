@@ -90,7 +90,7 @@ to the first free of `output_1`, `output_2`…, and the user gets a warning. Onl
 written into as it is. Reading and unpacking a folder skip whatever the same config writes inside it,
 the numbered folders included.
 
-Everything else that can refuse a run — not one image that opens, no backgrounds for the PSDs, an
+Everything else that can refuse a run — not one image that opens, no folder of PSD sources, an
 unknown option, a broken model, an output folder that cannot be made — comes after the downloads and
 the unpacking but before `cleandir`, wherever the config puts it. A refused run leaves the previous
 result where it was and makes no output folders; a model it has downloaded and an archive it has

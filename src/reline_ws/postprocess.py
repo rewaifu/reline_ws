@@ -1,6 +1,6 @@
 """PSD postprocess: pair processed images with their sources, save layered PSDs.
 
-Runs after the main chain, inside the same `process` phase and bar: for every
+Runs after the main chain, in the same `process` phase but on its own bar: for every
 image the chain wrote, the written file is re-read as the background (it
 defines the canvas, so the processed result is never scaled or clipped) and
 the matching source file goes on top as the overlay, fitted per the node's
@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import MAX_FILES, Code, RunError, explain, in_worker
-from .progress import ProgressTracker, Stage, Window
+from .progress import ProgressTracker, Stage
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -143,6 +143,8 @@ class PostState:
 
     done: int = 0
     total: int = 0
+    #: pages of the run, those without a source included
+    pages: int = 0
     #: stems whose PSD could not be composed
     skipped: list[str] = field(default_factory=list)
     stopped: bool = False
@@ -177,7 +179,8 @@ def _run_postprocess(
     paired = {stem for stem, _, _ in pairs}
     written = [os.path.join(chapter, stem) for chapter, stems in chapters.items() for stem in stems]
     state.skipped = [stem for stem in written if stem not in paired]
-    state.total = len(written)
+    state.pages = len(written)
+    state.total = len(pairs)
     psd_dir = os.path.join(processed_dir, "psd")
     # the binding's OverlayFit members are Capitalized (Fit, Cover, ...),
     # the wire sends lowercase ("fit", "cover", ...) — index by name so an
@@ -212,6 +215,7 @@ def _run_postprocess(
                 raise error from exc
             logger.warning("postprocess: %s skipped: %s", stem, error)
             state.skipped.append(stem)
+            state.done += 1
             continue
         # the PSD now holds the layer: the flat file it was composed from can
         # go when the node asked for it (the processed flat, never the source)
@@ -228,7 +232,6 @@ def _run_postprocess(
 async def run_postprocess(
     tracker: ProgressTracker,
     cancel_event: asyncio.Event,
-    window: Window,
     label: str,
     processed_dir: str,
     pages: list[str],
@@ -241,7 +244,9 @@ async def run_postprocess(
 
     `at` is the place of the config entry, for whatever goes wrong here."""
     state = PostState()
-    await tracker.open_stage(Stage.PROCESS, window, label=label, node="psd_compose")
+    # every source is opened before the first PSD: a stage of its own, or that time counts as PSDs
+    stage, done = Stage.READ, 0
+    await tracker.open_bar(stage, label=label, node="psd_compose")
     task = asyncio.create_task(
         in_worker(
             _run_postprocess,
@@ -255,13 +260,21 @@ async def run_postprocess(
         )
     )
     while not task.done():
-        await tracker.update(done=state.done, total=state.total)
+        if stage is Stage.READ and state.total:
+            stage = Stage.PROCESS
+            await tracker.open_bar(stage, label=label, node="psd_compose", total=state.total)
+        if state.done > done:
+            done = state.done
+            await tracker.update(done=done, force=True)
+        else:
+            await tracker.tick()
         state.stopped = cancel_event.is_set()
         await asyncio.sleep(0.2)
     await task
     if state.stopped:
         return False
-    await tracker.update(done=max(state.done, 0), total=max(state.total, 0), force=True)
+    await tracker.update(done=state.done, total=state.total, stage=Stage.PROCESS)
+    await tracker.finish()
     problem = _psd_problem(state, processed_dir, source_dir)
     if problem is not None:
         problem.at = at
@@ -274,10 +287,10 @@ def _psd_problem(state: PostState, processed_dir: str, source_dir: str) -> RunEr
     if state.skipped:
         return RunError(
             Code.PSD_SKIPPED,
-            f"{len(state.skipped)} of {state.total} PSD files could not be composed",
+            f"{len(state.skipped)} of {state.pages} PSD files could not be composed",
             path=processed_dir,
             count=len(state.skipped),
-            total=state.total,
+            total=state.pages,
             names=state.skipped[:MAX_FILES],
         )
     if state.total == 0:

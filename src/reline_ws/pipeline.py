@@ -781,7 +781,6 @@ def check_paths(section: str, items: list[dict]) -> None:
 async def run_postprocess_for(
     tracker: ProgressTracker,
     cancel_event: asyncio.Event,
-    window: Window,
     writer: PlanStep,
     postprocess: list[dict],
 ) -> bool:
@@ -789,9 +788,7 @@ async def run_postprocess_for(
 
     The writer claims its entry by output path (`path` == its own folder):
     uids are reminted on every import, paths are the stable identity. No
-    entry, or no `source_path` on it — nothing to do. The pass owns no bar of
-    its own: it reuses the image window the chain just filled, so the run
-    reports one more `process` step instead of a new phase.
+    entry, or no `source_path` on it — nothing to do.
     """
     output = writer.path
     if output is None or not isinstance(writer.node, FolderWriter):
@@ -806,7 +803,6 @@ async def run_postprocess_for(
         return await run_postprocess(
             tracker,
             cancel_event,
-            window,
             f"{writer.label} PSD",
             output,
             writer.node.written,
@@ -939,7 +935,7 @@ class PipelineWs:
 
             if self.steps[end - 1].is_writer:
                 finished = await run_postprocess_for(
-                    tracker, cancel_event, image_window, self.steps[end - 1], self.postprocess
+                    tracker, cancel_event, self.steps[end - 1], self.postprocess
                 )
                 if not finished:
                     return False

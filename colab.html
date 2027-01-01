@@ -2,16 +2,25 @@
 <section id="reline" lang="ru">
   <style>
     #reline { color-scheme:dark; font:14px/1.5 Inter,system-ui,sans-serif; color:#e6e7ea; background:#131316; border:1px solid #34343d; border-radius:16px; padding:16px; max-width:860px; overflow-wrap:anywhere }
-    #reline header, #reline .controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px }
+    #reline header, #reline .brand, #reline .controls { display:flex; align-items:center; gap:12px }
+    #reline header { justify-content:space-between }
+    #reline .brand, #reline .controls { flex-wrap:wrap; row-gap:2px }
+    #reline .identity { min-width:0 }
+    #reline .node { margin-top:3px; font-size:12px; color:#a3a7b0 }
+    #reline code { font:13px/1.5 ui-monospace,monospace; color:#d5d6dc; user-select:all; background:none; padding:0 }
     #reline strong { font-size:18px }
-    #reline .link { margin-left:auto; color:white; background:#975151; border:1px solid #b66b6b; border-radius:8px; padding:0 16px; text-decoration:none; font-weight:600; display:inline-flex; justify-content:center; align-items:center; gap:10px; min-height:44px }
-    #reline .link:hover { background:#aa5959 }
+    #reline .link, #reline button { display:inline-flex; align-items:center; justify-content:center; gap:8px; background:#222227; color:#e6e7ea; border:1px solid #34343d; border-radius:8px; box-sizing:border-box; min-height:40px; padding:8px 14px; font:inherit; font-weight:500; cursor:pointer; white-space:nowrap; text-decoration:none }
+    #reline .link svg { color:#bfc1c9 }
+    #reline .link span::first-letter { text-transform:uppercase }
+    #reline .link:hover { background:#29292f; border-color:#54545f }
     #reline .state, #reline footer { color:#a3a7b0; font-size:13px }
     #reline .state::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:#fbbf24 }
     #reline .online::before { background:#4ade80 }
-    #reline .box { margin:12px 0; background:#1b1b1f; border:1px solid #34343d; padding:12px; border-radius:12px }
-    #reline select, #reline button { border:1px solid #45454f; border-radius:8px; min-height:44px; padding:8px 12px; color:inherit; font:inherit; cursor:pointer; box-sizing:border-box; max-width:100% }
-    #reline .picker { position:relative; flex:2 1 240px; min-width:0; color:#a3a7b0 }
+    #reline .box { margin:14px 0 10px; border-top:1px solid #34343d; padding-top:14px }
+    #reline label { font-weight:500 }
+    #reline .controls { gap:8px }
+    #reline select { border:1px solid #45454f; border-radius:8px; height:44px; padding:8px 12px; font:inherit; cursor:pointer; box-sizing:border-box }
+    #reline .picker { position:relative; flex:1 1 220px; min-width:0; color:#a3a7b0 }
     #reline .picker svg { position:absolute; top:50%; transform:translateY(-50%); pointer-events:none }
     #reline .file { left:12px }
     #reline .arrow { right:12px }
@@ -26,19 +35,31 @@
       #reline option:checked { background:#633e41 }
       #reline option:enabled:hover, #reline option:focus-visible { background:#45454f }
     }
-    @media (max-width:510px) { #reline .link { flex:1 0 75% } }
-    #reline button { background:#975151; color:white; font-weight:600; flex:1 0 124px }
-    #reline button:enabled:hover { background:#aa5959 }
+    #reline button { min-height:44px; font-weight:600; border-color:#975151; min-width:140px }
+    #reline button:enabled:hover { background:#392629; border-color:#b66b6b }
+    @media (max-width:440px) {
+      #reline header { align-items:flex-start; position:relative }
+      #reline .identity { width:100% }
+      #reline .brand { flex-direction:column; align-items:flex-start; padding-right:112px }
+      #reline .link { position:absolute; right:0; top:0 }
+      #reline .link { padding:8px 10px; min-height:44px }
+      #reline .link span span { display:none }
+      #reline button { width:100% }
+    }
+    @media (pointer:coarse) { #reline .link { min-height:44px } }
     #reline :disabled { opacity:.65; cursor:default }
     #reline :focus-visible { outline:2px solid #e6e7ea; outline-offset:2px }
     #reline .controls, #reline .result, #reline .alert { margin-top:8px }
     #reline .alert { color:#f87171 }
-    #reline .alert:empty { display:none }
+    #reline .alert:empty, #reline .result:empty { display:none }
     #reline progress { width:100%; height:10px; accent-color:#4ade80 }
   </style>
   <header>
-    <strong>Reline</strong><span class="state">Подключение…</span>
-    <a class="link" href="https://front.kuma.pics?api=wss://__HOST__/run" target="_blank" rel="noopener noreferrer">Открыть веб-редактор <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
+    <div class="identity">
+      <div class="brand"><strong>Reline</strong><span class="state">Подключение…</span></div>
+      <div class="node">ID ноды: <code>__NODE_ID__</code></div>
+    </div>
+    <a class="link" href="https://front.kuma.pics?api=wss://__HOST__/run" target="_blank" rel="noopener noreferrer" aria-label="Открыть веб-редактор в новой вкладке"><span><span>Открыть </span>редактор</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3"/></svg></a>
   </header>
   <div class="box">
     <label for="reline-config">Конфиг на Google Диске</label>
@@ -48,13 +69,13 @@
         <svg class="file" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h6"/></svg>
         <svg class="arrow" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
       </div>
-      <button type="button" disabled>Запустить</button>
+      <button type="button" disabled><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.8a.8.8 0 0 1 1.2-.7l8 5.2a.8.8 0 0 1 0 1.4l-8 5.2a.8.8 0 0 1-1.2-.7Z"/></svg><span>Запустить</span></button>
     </div>
     <div class="result" role="status"></div>
     <progress max="100" aria-label="Обработка" hidden></progress>
     <div class="alert" role="alert"></div>
   </div>
-  <footer>Пути берутся из конфига. Чтобы изменить их, откройте редактор. Оставьте ячейку запущенной.</footer>
+  <footer>Пути берутся из конфига. Оставьте ячейку запущенной.</footer>
 </section>
 <script>
 (() => {
@@ -65,9 +86,9 @@
   let files = {}, busy = false, pending = false, connected = false, lastRun;
 
   function update() {
-    select.disabled = !connected || pending || busy || select.options.length < 2;
+    select.disabled = !connected || pending || busy || !select.value;
     button.disabled = select.disabled || !files[select.value]?.ready;
-    button.textContent = pending ? "Запуск…" : busy ? "В работе" : "Запустить";
+    button.querySelector("span").textContent = pending ? "Запуск…" : busy ? "В работе" : "Запустить";
   }
   function list(data) {
     if (connected && JSON.stringify(files) === JSON.stringify(data)) return;
@@ -77,15 +98,15 @@
     state.textContent = "Колаб запущен";
     const previous = select.value;
     const keys = Object.keys(data).sort();
-    select.replaceChildren(new Option(keys.length ? "Выберите конфиг" : "Сохраните конфиг в редакторе", ""));
+    select.replaceChildren();
+    if (!keys.length) select.add(new Option("Нет конфигов", ""));
     for (const key of keys) {
       const name = key === "draft.json" ? "Текущие настройки" : data[key].name;
       const option = new Option(name + (data[key].ready ? "" : " · проверьте в редакторе"), key);
       option.disabled = !data[key].ready;
       select.add(option);
     }
-    if (data[previous]) select.value = previous;
-    else if (!previous && keys.length === 1 && data[keys[0]].ready) select.value = keys[0];
+    if (keys.length) select.value = data[previous]?.ready ? previous : keys.find(key => data[key].ready) ?? keys[0];
     update();
   }
   function status(data) {

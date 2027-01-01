@@ -84,7 +84,8 @@ def main():
     with open("/content/uvicorn.log", "w") as server_log, open("/content/krot.log", "w") as tunnel_log:
         try:
             output.clear()
-            display(HTML((root / "colab.html").read_text().replace("__HOST__", host)))
+            panel = (root / "colab.html").read_text(encoding="utf-8")
+            display(HTML(panel.replace("__HOST__", host).replace("__NODE_ID__", name)))
             supervise({
                 "server": (
                     [sys.executable, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "8000"],

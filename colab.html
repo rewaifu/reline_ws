@@ -11,8 +11,9 @@
     #reline strong { font-size:18px }
     #reline .link, #reline button { display:inline-flex; align-items:center; justify-content:center; gap:8px; background:#222227; color:#e6e7ea; border:1px solid #34343d; border-radius:8px; box-sizing:border-box; min-height:40px; padding:8px 14px; font:inherit; font-weight:500; cursor:pointer; white-space:nowrap; text-decoration:none }
     #reline .link svg { color:#bfc1c9 }
-    #reline .link span::first-letter { text-transform:uppercase }
-    #reline .link:hover { background:#29292f; border-color:#54545f }
+    #reline .actions { display:flex; gap:8px; align-items:center }
+    #reline .link:hover, #reline .language:hover { background:#29292f; border-color:#54545f }
+    #reline .language { min-width:44px; padding:8px; font-size:13px }
     #reline .state, #reline footer { color:#a3a7b0; font-size:13px }
     #reline .state::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:#fbbf24 }
     #reline .online::before { background:#4ade80 }
@@ -35,21 +36,19 @@
       #reline option:checked { background:#633e41 }
       #reline option:enabled:hover, #reline option:focus-visible { background:#45454f }
     }
-    #reline button { min-height:44px; font-weight:600; border-color:#975151; min-width:140px }
-    #reline button:enabled:hover { background:#392629; border-color:#b66b6b }
+    #reline .controls button { min-height:44px; font-weight:600; border-color:#975151; min-width:140px }
+    #reline .controls button:enabled:hover { background:#392629; border-color:#b66b6b }
     #reline button.stop { color:#fca5a5; background:#322124 }
     #reline button.stop svg { display:none }
     #reline button.stop::before { content:""; width:11px; height:11px; border-radius:2px; background:currentColor }
-    @media (max-width:440px) {
-      #reline header { align-items:flex-start; position:relative }
-      #reline .identity { width:100% }
-      #reline .brand { flex-direction:column; align-items:flex-start; padding-right:112px }
-      #reline .link { position:absolute; right:0; top:0 }
-      #reline .link { padding:8px 10px; min-height:44px }
-      #reline .link span span { display:none }
-      #reline button { width:100% }
+    @media (max-width:500px) {
+      #reline header { flex-wrap:wrap }
+      #reline .actions { width:100% }
+      #reline .link { flex:1; min-height:44px }
+      #reline .language { min-height:44px }
+      #reline .controls button { width:100% }
     }
-    @media (pointer:coarse) { #reline .link { min-height:44px } }
+    @media (pointer:coarse) { #reline .link, #reline .language { min-height:44px } }
     #reline :disabled { opacity:.65; cursor:default }
     #reline :focus-visible { outline:2px solid #e6e7ea; outline-offset:2px }
     #reline .controls, #reline .result, #reline .alert { margin-top:8px }
@@ -60,9 +59,12 @@
   <header>
     <div class="identity">
       <div class="brand"><strong>Reline</strong><span class="state">Подключение…</span></div>
-      <div class="node">ID ноды: <code>__NODE_ID__</code></div>
+      <div class="node"><span>ID ноды:</span> <code>__NODE_ID__</code></div>
     </div>
-    <a class="link" href="https://front.kuma.pics?api=wss://__HOST__/run" target="_blank" rel="noopener noreferrer" aria-label="Открыть веб-редактор в новой вкладке"><span><span>Открыть </span>редактор</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3"/></svg></a>
+    <div class="actions">
+      <button class="language" type="button" lang="en" aria-label="Switch to English">EN</button>
+      <a class="link" href="https://front.kuma.pics?api=wss://__HOST__/run" target="_blank" rel="noopener noreferrer" aria-label="Открыть веб-редактор в новой вкладке"><span>Открыть редактор</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3"/></svg></a>
+    </div>
   </header>
   <div class="box">
     <label for="reline-config">Конфиг на Google Диске</label>
@@ -84,54 +86,98 @@
 (() => {
   const root = document.getElementById("reline");
   const get = selector => root.querySelector(selector);
-  const state = get(".state"), select = get("select"), button = get("button");
+  const state = get(".state"), select = get("select"), button = get(".controls button");
+  const language = get(".language");
   const result = get(".result"), bar = get("progress"), alert = get(".alert");
   let files = {}, busy = false, pending = false, connected = false, lastRun, stopping;
+  let loaded = false, reconnecting = false, report, error = "";
+  const t = (ru, en) => root.lang === "en" ? en : ru;
+  const errors = {
+    "Не указан ID запуска.": "Missing run ID.",
+    "Конфиг изменился. Выберите его снова.": "The config changed. Select it again.",
+    "Конфиг изменился или слишком большой.": "The config changed or is too large.",
+    "Неверный формат конфига.": "Invalid config format.",
+    "Файлы конфига не совпадают. Сохраните его в редакторе.": "The config files do not match. Save the config in the editor again.",
+    "запуск уже идёт": "A run is already in progress.",
+  };
+  function translate() {
+    language.lang = t("en", "ru");
+    language.textContent = language.lang.toUpperCase();
+    language.title = t("Switch to English", "Переключить на русский");
+    language.setAttribute("aria-label", language.title);
+    get(".node span").textContent = t("ID ноды:", "Node ID:");
+    get(".link span").textContent = t("Открыть редактор", "Open editor");
+    get(".link").setAttribute("aria-label", t("Открыть веб-редактор в новой вкладке", "Open editor in a new tab"));
+    get("label").textContent = t("Конфиг на Google Диске", "Config on Google Drive");
+    bar.setAttribute("aria-label", t("Обработка", "Processing"));
+    get("footer").textContent = t("Пути берутся из конфига. Оставьте ячейку запущенной.", "Paths come from the config. Keep this cell running.");
+    if (loaded) renderOptions();
+    else select.options[0].textContent = t("Загрузка…", "Loading…");
+    renderResult();
+    update();
+  }
+  try { if (localStorage.getItem("reline:colab:lang") === "en") root.lang = "en"; } catch {}
+  language.onclick = () => {
+    root.lang = language.lang;
+    try { localStorage.setItem("reline:colab:lang", root.lang); } catch {}
+    translate();
+  };
 
   function update() {
+    state.textContent = connected ? t("Колаб запущен", "Colab is running")
+      : reconnecting ? t("Нет связи. Переподключение…", "Disconnected. Reconnecting…") : t("Подключение…", "Connecting…");
+    alert.textContent = t(error, errors[error] ?? error);
     select.disabled = !connected || pending || busy || !select.value;
     button.classList.toggle("stop", busy);
     button.disabled = !connected || pending || (busy ? !lastRun || !!stopping : !files[select.value]?.ready);
-    button.querySelector("span").textContent = stopping ? "Остановка…" : busy ? "Остановить" : pending ? "Запуск…" : "Запустить";
+    button.querySelector("span").textContent = stopping ? t("Остановка…", "Stopping…") : busy ? t("Остановить", "Stop") : pending ? t("Запуск…", "Starting…") : t("Запустить", "Run");
   }
   function list(data) {
     if (connected && JSON.stringify(files) === JSON.stringify(data)) return;
     files = data;
-    connected = true;
+    loaded = connected = true;
     state.className = "state online";
-    state.textContent = "Колаб запущен";
+    renderOptions();
+    update();
+  }
+  function renderOptions() {
+    const data = files;
     const previous = select.value;
     const keys = Object.keys(data).sort();
     select.replaceChildren();
-    if (!keys.length) select.add(new Option("Нет конфигов", ""));
+    if (!keys.length) select.add(new Option(t("Нет конфигов", "No configs"), ""));
     for (const key of keys) {
-      const name = key === "draft.json" ? "Текущие настройки" : data[key].name;
-      const option = new Option(name + (data[key].ready ? "" : " · проверьте в редакторе"), key);
+      const name = key === "draft.json" ? t("Текущие настройки", "Current settings") : data[key].name;
+      const option = new Option(name + (data[key].ready ? "" : t(" · проверьте в редакторе", " · check in editor")), key);
       option.disabled = !data[key].ready;
       select.add(option);
     }
     if (keys.length) select.value = data[previous]?.ready ? previous : keys.find(key => data[key].ready) ?? keys[0];
-    update();
   }
   function status(data) {
     busy = data.status === "running";
     if (!busy || stopping !== data.run_id) stopping = undefined;
-    const p = data.progress || {};
+    if (busy || data.result || lastRun) report = data;
+    if (data.run_id && data.run_id !== lastRun) error = "";
+    lastRun = data.run_id;
+    renderResult();
+    update();
+  }
+  function renderResult() {
+    if (!report) return;
+    const p = report.progress || {};
     bar.hidden = !busy;
     if (busy) {
       bar.value = p.percent ?? 0;
-      result.textContent = [p.label || "Обработка", `${bar.value}%`, p.total && `${p.done} / ${p.total}`].filter(Boolean).join(" · ");
-    } else if (data.status === "idle" && lastRun) {
-      result.textContent = "Нет данных о предыдущем запуске. Проверьте результат на Диске.";
-    } else if (data.result) {
-      result.textContent = data.result.ok ? "Готово. Результат сохранён по пути из конфига."
-        : data.result.cancelled ? "Обработка остановлена" : `Ошибка: ${data.result.error}`;
+      result.textContent = [p.label || t("Обработка", "Processing"), `${bar.value}%`, p.total && `${p.done} / ${p.total}`].filter(Boolean).join(" · ");
+    } else if (report.status === "idle") {
+      result.textContent = t("Нет данных о предыдущем запуске. Проверьте результат на Диске.", "Previous run unavailable. Check Google Drive for results.");
+    } else if (report.result) {
+      result.textContent = report.result.ok ? t("Готово. Результат сохранён по пути из конфига.", "Done. Output saved to the path in the config.")
+        : report.result.cancelled ? t("Обработка остановлена", "Processing stopped") : `${t("Ошибка", "Error")}: ${report.result.error}`;
     }
-    if (data.run_id && data.run_id !== lastRun) alert.textContent = "";
-    lastRun = data.run_id;
-    update();
   }
-  select.onchange = () => { alert.textContent = ""; update(); };
+  select.onchange = () => { error = ""; update(); };
   function connect() {
     const ws = new WebSocket("wss://__HOST__/panel");
     const send = m => ws.send(JSON.stringify({m}));
@@ -146,7 +192,7 @@
     };
     button.onclick = () => {
       if (button.disabled || ws.readyState !== 1) return;
-      alert.textContent = "";
+      error = "";
       if (busy) {
         stopping = lastRun;
         update();
@@ -165,17 +211,18 @@
       if (m === "accepted") { pending = false; status({...d,status:"running"}); }
       if (m === "progress") status({run_id:d.run_id,status:"running",progress:d});
       if (m === "done") status({run_id:d.run_id,result:d});
-      if (m === "error") { pending = false; alert.textContent = d.message; update(); }
+      if (m === "error") { pending = false; error = d.message; update(); }
     };
     ws.onclose = () => {
       clearInterval(timer);
       connected = pending = false;
+      reconnecting = true;
       state.className = "state";
-      state.textContent = "Нет связи. Переподключение…";
       update();
       if (root.isConnected) setTimeout(connect, 3000);
     };
   }
+  translate();
   connect();
 })();
 </script>

@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import WebSocketDisconnect
 
 from .handlers.configs import MAX_CONFIG_BYTES, pipeline_path
-from .handlers.run import handle_start, handle_status
+from .handlers.run import handle_start, handle_status, handle_stop
 from .session import Connection
 
 
@@ -82,6 +82,13 @@ async def serve_panel(conn: Connection, folder: Path) -> None:
                 break
             try:
                 if request.get("m") == "status":
+                    await handle_status(conn, 0, {})
+                elif request.get("m") == "stop":
+                    # Never let a delayed click cancel a subsequent run.
+                    run_id = request.get("run_id")
+                    if not isinstance(run_id, str) or not run_id:
+                        raise ValueError("Не указан ID запуска.")
+                    await handle_stop(conn, 2, {"run_id": run_id})
                     await handle_status(conn, 0, {})
                 elif request.get("m") == "list":
                     files = await asyncio.to_thread(scan, folder, files)

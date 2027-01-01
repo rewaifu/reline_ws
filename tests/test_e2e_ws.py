@@ -451,6 +451,16 @@ async def panel(checks: Checks, tmp: str, origin: str) -> None:
                 checks.true("panel receives progress and completion", progress and frame["d"]["ok"])
                 break
         checks.eq("panel uses the saved output path", len(list((Path(tmp) / "base/panel_out").glob("*.png"))), 12)
+        make_images(os.path.join(tmp, "in"), ABANDON_IMAGES)
+        second = await ask("start", file=name, version=version)
+        checks.eq("panel can start again", second["m"], "accepted")
+        await ui.send(json.dumps({"m": "stop", "run_id": second["d"]["run_id"]}))
+        while True:
+            frame = json.loads(await asyncio.wait_for(ui.recv(), 30))
+            if frame["m"] == "done":
+                checks.true("panel cancels only the active job", frame["d"]["cancelled"])
+                break
+        checks.eq("panel remains connected after stop", (await ask("status"))["d"]["status"], "cancelled")
         await send(editor, {"m": "config_delete", "id": 2, "d": {"name": name}})
         await read_frame(editor)
         checks.true("deleting also removes the pipeline", not runnable.exists())

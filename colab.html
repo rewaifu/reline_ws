@@ -37,6 +37,9 @@
     }
     #reline button { min-height:44px; font-weight:600; border-color:#975151; min-width:140px }
     #reline button:enabled:hover { background:#392629; border-color:#b66b6b }
+    #reline button.stop { color:#fca5a5; background:#322124 }
+    #reline button.stop svg { display:none }
+    #reline button.stop::before { content:""; width:11px; height:11px; border-radius:2px; background:currentColor }
     @media (max-width:440px) {
       #reline header { align-items:flex-start; position:relative }
       #reline .identity { width:100% }
@@ -83,12 +86,13 @@
   const get = selector => root.querySelector(selector);
   const state = get(".state"), select = get("select"), button = get("button");
   const result = get(".result"), bar = get("progress"), alert = get(".alert");
-  let files = {}, busy = false, pending = false, connected = false, lastRun;
+  let files = {}, busy = false, pending = false, connected = false, lastRun, stopping;
 
   function update() {
     select.disabled = !connected || pending || busy || !select.value;
-    button.disabled = select.disabled || !files[select.value]?.ready;
-    button.querySelector("span").textContent = pending ? "Запуск…" : busy ? "В работе" : "Запустить";
+    button.classList.toggle("stop", busy);
+    button.disabled = !connected || pending || (busy ? !lastRun || !!stopping : !files[select.value]?.ready);
+    button.querySelector("span").textContent = stopping ? "Остановка…" : busy ? "Остановить" : pending ? "Запуск…" : "Запустить";
   }
   function list(data) {
     if (connected && JSON.stringify(files) === JSON.stringify(data)) return;
@@ -111,6 +115,7 @@
   }
   function status(data) {
     busy = data.status === "running";
+    if (!busy || stopping !== data.run_id) stopping = undefined;
     const p = data.progress || {};
     bar.hidden = !busy;
     if (busy) {
@@ -141,8 +146,14 @@
     };
     button.onclick = () => {
       if (button.disabled || ws.readyState !== 1) return;
-      pending = true;
       alert.textContent = "";
+      if (busy) {
+        stopping = lastRun;
+        update();
+        ws.send(JSON.stringify({m:"stop", run_id:lastRun}));
+        return;
+      }
+      pending = true;
       update();
       ws.send(JSON.stringify({m:"start", file:select.value, version:files[select.value].version}));
     };

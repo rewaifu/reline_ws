@@ -267,7 +267,7 @@ src/reline_ws/
     models.py              model install / download / archive search
     archives.py            patool extraction (recursive, safe ordering)
   handlers/
-    run.py                 start / stop / status / attach and the run job
+    run.py                 version / start / stop / status / attach and the run job
     fs.py                  ls (path autocompletion)
     configs.py             config_list / config_read / config_delete
     model_db.py            models (the model list)

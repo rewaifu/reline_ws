@@ -13,7 +13,12 @@ from typing import Any, cast
 
 import msgpack
 
+#: An editor that needs a higher number starts no run here and asks to update the
+#: runner. When to raise it: `version` in WS_API.md
+PROTOCOL_VERSION = 1
+
 # client -> server
+M_VERSION = "version"
 M_START = "start"
 M_STOP = "stop"
 M_ECHO = "echo"
@@ -27,6 +32,7 @@ M_CONFIG_WRITE = "config_write"
 M_MODELS = "models"
 
 # server -> client
+E_VERSION = "version"
 E_ACCEPTED = "accepted"
 E_PROGRESS = "progress"
 E_WARNING = "warning"

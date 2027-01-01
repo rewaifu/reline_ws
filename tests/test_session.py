@@ -15,7 +15,7 @@ from _harness import Checks, finish
 from reline_ws.gate import BusyGate
 from reline_ws.handlers.configs import config_path
 from reline_ws.handlers.fs import list_directory, parse_extensions
-from reline_ws.protocol import E_ECHO, E_ERROR, E_LS, FrameError, done_payload, pack, unpack
+from reline_ws.protocol import E_ECHO, E_ERROR, E_LS, PROTOCOL_VERSION, FrameError, done_payload, pack, unpack
 from reline_ws.runs import KEEP_FINISHED, RETAIN_S, BusyError
 from reline_ws.session import Connection
 from starlette.websockets import WebSocketDisconnect
@@ -115,6 +115,9 @@ async def scenario(checks: Checks, tmp: str) -> None:
     checks.true("…that names the method", "nope" in socket.last["d"]["message"])
     checks.eq("…with a code for the client", socket.last["d"]["failure"], {"code": "unknown_method", "params": {"method": "nope"}})
     checks.eq("…and is not fatal", socket.last["d"]["fatal"], False)
+
+    await conn.dispatch({"m": "version", "id": 7, "d": {}})
+    checks.eq("the protocol is named before a run", socket.last, {"m": "version", "id": 7, "d": {"protocol": PROTOCOL_VERSION}})
 
     await conn.dispatch({"m": "echo"})
     checks.eq("a frame without id still answers", (socket.last["m"], socket.last["id"]), (E_ECHO, 0))
@@ -422,9 +425,7 @@ async def repeated_start(checks: Checks, tmp: str) -> None:
 
     stranger, theirs = redial()
     await stranger.dispatch({"m": "start", "id": 1, "d": {"pipeline": wipe, "run_id": "other-1"}})
-    checks.eq("a runner busy with another run says it is not the client's own", (code_of(theirs.last), theirs.last["d"]["run_id"], theirs.last["d"]["own"]), ("busy", "mine-1", False))
-    await stranger.dispatch({"m": "start", "id": 2, "d": {"pipeline": wipe}})
-    checks.eq("…and cannot tell when the client gave no number", (code_of(theirs.last), "own" in theirs.last["d"]), ("busy", False))
+    checks.eq("a runner busy with another run names it", (code_of(theirs.last), theirs.last["d"]["run_id"]), ("busy", "mine-1"))
 
     await record.task
     checks.eq("the one who came back gets the end", [(frame["id"], frame["d"]["ok"]) for frame in socket.of("done")], [(2, True)])

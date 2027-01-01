@@ -1,4 +1,4 @@
-"""`start` / `stop` / `status` / `attach`: the run lifecycle.
+"""`version` / `start` / `stop` / `status` / `attach`: the run lifecycle.
 
 Path bases come from the request and are all optional: `root` (every node
 path, the configs folder, a relative `models`), `models` (model files),
@@ -55,7 +55,9 @@ from ..protocol import (
     E_DONE,
     E_PROGRESS,
     E_STATUS,
+    E_VERSION,
     E_WARNING,
+    PROTOCOL_VERSION,
     done_payload,
 )
 from ..runs import BusyError, RunRecord, RunRegistry, is_run_id
@@ -64,6 +66,10 @@ if TYPE_CHECKING:
     from ..session import Connection
 
 logger = logging.getLogger("uvicorn.error")
+
+
+async def handle_version(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
+    await conn.reply(request_id, E_VERSION, {"protocol": PROTOCOL_VERSION})
 
 
 async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
@@ -97,14 +103,11 @@ async def handle_start(conn: "Connection", request_id: int, d: dict[str, Any]) -
         record = conn.registry.start(request_id, run_id)
     except BusyError as exc:
         # `run_id` sits next to the message: that is where a client that knows no
-        # codes looks for the run to attach to. A client that numbered its own run
-        # is told that this one is not it: an older runner cannot say, and there a
-        # repeated `start` has to take the run in flight for its own
+        # codes looks for the run to attach to
         await conn.refuse(
             request_id,
             RunError(Code.BUSY, "worker busy"),
             **({"run_id": exc.run_id} if exc.run_id else {}),
-            **({"own": False} if run_id is not None else {}),
         )
         return
     try:

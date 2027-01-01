@@ -36,6 +36,7 @@ from .protocol import (
     M_START,
     M_STATUS,
     M_STOP,
+    M_VERSION,
     error_payload,
     event,
     pack,
@@ -50,6 +51,7 @@ Handler = Callable[["Connection", int, dict[str, Any]], Awaitable[None]]
 #: method name -> handler. `echo` is handled inline in `dispatch`: it is the
 #: heartbeat and must never queue behind anything else.
 ROUTES: dict[str, Handler] = {
+    M_VERSION: run.handle_version,
     M_START: run.handle_start,
     M_STOP: run.handle_stop,
     M_STATUS: run.handle_status,
@@ -241,7 +243,7 @@ class Connection(Generic[S]):
                 logger.error("handler failed for %r: %s", method, error, exc_info=exc)
             else:
                 logger.info("%s refused [%s]: %s", method, error.code.value, error.line())
-            # `own` as in a `busy` answer: an older runner cannot know the number a
-            # `start` went out with, and there the run in flight may be the client's
+            # an older runner sends no `own`, and a client that looks for its run at
+            # a new address asks it what it is doing instead
             extra = {"own": False} if error.code is Code.UNKNOWN_RUN else {}
             await self.refuse(request_id, error, **extra)

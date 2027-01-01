@@ -120,6 +120,16 @@ async def check_presets(checks: Checks, tmp: str) -> None:
     await rooted.dispatch({"m": "config_write", "id": 13, "d": {"name": "r.json", "content": "{}"}})
     checks.true("a relative presets dir goes under --root", os.path.isfile(os.path.join(tmp, "saved", "r.json")))
 
+    # -- a disk that is not mounted: nothing is made in its place ----------------
+    root = os.path.join(tmp, "disk", "root")
+    away = Connection(FakeSocket(), BusyGate(), root=root, presets_dir="saved")
+    for method in ("config_list", "config_read", "config_write", "config_delete"):
+        await away.dispatch({"m": method, "id": 24, "d": {"name": "user-1.json", "content": "{}"}})
+        checks.eq(f"{method} without the disk is refused", (code_of(away.ws.last), os.path.exists(root)), ("drive_not_mounted", False))
+    os.makedirs(root)
+    await away.dispatch({"m": "config_write", "id": 25, "d": {"name": "user-1.json", "content": "{}"}})
+    checks.true("…and the folder is made once the disk is there", os.path.isfile(os.path.join(root, "saved", "user-1.json")))
+
     # -- a start may still name its own folder ----------------------------------
     other = os.path.join(tmp, "other")
     conn.prepare_configs_dir(other)

@@ -126,7 +126,8 @@ With `RELINE_PRESETS_DIR` set, the presets a user saves in the UI are kept as fi
 (`config_list` / `config_read` / `config_write` / `config_delete`, see `WS_API.md`): one JSON file
 per preset, written atomically, the folder created on the first write. The stack on the screen is
 kept there too, as `draft.json`, and what of each file can be run goes to `pipelines/`. Without the
-folder `config_list` answers `enabled: false` and the UI says the runner stores nothing.
+folder `config_list` answers `enabled: false` and the UI says the runner stores nothing. While the
+folder of `RELINE_ROOT` is missing (its disk is not mounted), all four answer `drive_not_mounted`.
 
 ## Keeping the event loop free
 

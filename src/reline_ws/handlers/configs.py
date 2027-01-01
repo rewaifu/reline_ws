@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..errors import Code, RunError
+from ..pipeline import check_mounted
 from ..protocol import E_CONFIG_LIST, E_CONFIG_READ, E_CONFIG_WRITE
 
 if TYPE_CHECKING:
@@ -125,13 +126,14 @@ def delete_config(path: str) -> None:
         editor.unlink()
 
 
-def _preset_path(conn: "Connection", name: Any) -> str:
+async def _preset_path(conn: "Connection", name: Any) -> str:
     """The file a request is about."""
     if conn.configs_dir is None:
         raise RunError(Code.PRESETS_OFF, "this runner keeps no presets: it has no --presets-dir")
     path = config_path(conn.configs_dir, name)
     if path is None:
         raise _invalid("name must be a plain file name")
+    await asyncio.to_thread(check_mounted, path, conn.root)
     return path
 
 
@@ -140,6 +142,8 @@ def _invalid(reason: str) -> RunError:
 
 
 async def handle_list(conn: "Connection", request_id: int, _d: dict[str, Any]) -> None:
+    if conn.configs_dir is not None:
+        await asyncio.to_thread(check_mounted, conn.configs_dir, conn.root)
     names = await asyncio.to_thread(list_names, conn.configs_dir)
     await conn.reply(
         request_id,
@@ -149,13 +153,13 @@ async def handle_list(conn: "Connection", request_id: int, _d: dict[str, Any]) -
 
 
 async def handle_read(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = _preset_path(conn, d.get("name"))
+    path = await _preset_path(conn, d.get("name"))
     content = await asyncio.to_thread(read_text, path)
     await conn.reply(request_id, E_CONFIG_READ, {"name": d["name"], "content": content})
 
 
 async def handle_write(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = _preset_path(conn, d.get("name"))
+    path = await _preset_path(conn, d.get("name"))
     content = d.get("content")
     if not isinstance(content, str):
         raise _invalid("content must be a string")
@@ -166,6 +170,6 @@ async def handle_write(conn: "Connection", request_id: int, d: dict[str, Any]) -
 
 
 async def handle_delete(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
-    path = _preset_path(conn, d.get("name"))
+    path = await _preset_path(conn, d.get("name"))
     await asyncio.to_thread(delete_config, path)
     await conn.reply(request_id, "ok")

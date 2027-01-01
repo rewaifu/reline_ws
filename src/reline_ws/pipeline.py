@@ -535,20 +535,25 @@ def check_folders(nodes: list[dict]) -> None:
         results.append(path)
 
 
-def check_root(nodes: list[dict], root: str | None) -> None:
+def check_mounted(path: str, root: str | None) -> None:
     """Refuse a path under a root that is not there: most likely its disk is not mounted, and
-    the result would go to the disk of the machine."""
+    the files would go to the disk of the machine."""
+    if root is None or os.path.isdir(root) or not holds(root, path):
+        return
+    try:
+        os.stat(root)
+    except FileNotFoundError:
+        message = f"the root folder is not there: {root}"
+        raise RunError(Code.DRIVE_NOT_MOUNTED, message, path=root) from None
+
+
+def check_root(nodes: list[dict], root: str | None) -> None:
     for position, item in enumerate(nodes):
         options = item.get("options")
         path = options.get("path") if isinstance(options, dict) else None
-        if root is None or not isinstance(path, str) or not holds(root, path):
-            continue
-        with located(**place_of("nodes", item, position)):
-            try:
-                os.stat(root)
-            except FileNotFoundError:
-                message = f"the root folder is not there: {root}"
-                raise RunError(Code.DRIVE_NOT_MOUNTED, message, path=root) from None
+        if isinstance(path, str):
+            with located(**place_of("nodes", item, position)):
+                check_mounted(path, root)
 
 
 def check_model(options: dict) -> None:

@@ -7,6 +7,29 @@ is done, cancelled or failed.
 
 The wire protocol is specified in the frontend repository: **`WS_API.md`**.
 
+## Google Colab
+
+Откройте [Reline.ipynb](Reline.ipynb) в Colab и запустите ячейку.
+Токен Krot уже указан в блокноте. Ячейка загружает ветку `v2`.
+Ссылка на редактор даёт доступ к запущенному серверу и файлам, держите её в секрете.
+
+В `Мой диск/Reline/configs` редактор записывает `user-*.json` (пресеты)
+и `draft.json` (последние правки). Для каждого валидного конфига появляется
+второй файл с тем же именем в `pipelines/`, готовый для `start.pipeline`.
+При открытии редактор показывает черновик. Стек из браузера остаётся, только если
+в нём есть правки новее, которых ещё нет ни на одном диске. Открытая вкладка, пока
+она на экране, проверяет список пользовательских пресетов каждые 5 секунд.
+Встроенные пресеты остаются в редакторе. Для старых пресетов один раз откройте
+редактор по ссылке из ячейки. Конфиги с ошибками нужно исправить там же.
+Панель `/panel` обновляется каждые 2 секунды и запускает сохранённый `pipeline`.
+Если в папке результата уже есть файлы, новые сохраняются рядом, в `output_1`.
+Клиентские хуки `prepare` и `beforeRun` при запуске из панели не выполняются.
+
+Если процесс сервера или туннеля завершается, ячейка запускает его снова
+с задержкой от 1 до 30 секунд. При падении сервера прерванное задание нужно
+запустить заново. Логи: `/content/uvicorn.log`, `/content/krot.log`.
+Остановка ячейки или отключение среды Colab завершает работу.
+
 ## Install and run
 
 ```bash
@@ -101,8 +124,9 @@ already emptied.
 
 With `RELINE_PRESETS_DIR` set, the presets a user saves in the UI are kept as files in that folder
 (`config_list` / `config_read` / `config_write` / `config_delete`, see `WS_API.md`): one JSON file
-per preset, written atomically, the folder created on the first write. Without it `config_list`
-answers `enabled: false` and the UI says the runner stores nothing.
+per preset, written atomically, the folder created on the first write. The stack on the screen is
+kept there too, as `draft.json`, and what of each file can be run goes to `pipelines/`. Without the
+folder `config_list` answers `enabled: false` and the UI says the runner stores nothing.
 
 ## Keeping the event loop free
 
@@ -251,8 +275,10 @@ hostname answers a short `text/plain` line without JSON.
 
 ```
 app.py                     uvicorn entry point (thin shim over the package)
+colab.py, colab.html       the notebook: server, tunnel and the page with the panel
 src/reline_ws/
-  server.py                FastAPI app, the single `/run` endpoint
+  server.py                FastAPI app, the `/run` and `/panel` endpoints
+  panel.py                 `/panel`: lists the saved configs and runs one of them
   session.py               per-connection state + method routing table
   modeldb.py               the model list: fetch, disk copy, refresh rules
   runs.py                  server-wide run registry (attach/status, 5-min retain)

@@ -40,6 +40,7 @@ from .protocol import (
     error_payload,
     event,
     pack,
+    unpack,
 )
 from .pipeline import resolve_path
 from .runs import RunRegistry
@@ -70,6 +71,8 @@ class Socket(Protocol):
 
     async def send_bytes(self, data: bytes, /) -> None: ...
 
+    async def send_json(self, data: Any, /) -> None: ...
+
     async def close(self) -> None: ...
 
 
@@ -87,8 +90,10 @@ class Connection(Generic[S]):
         registry: RunRegistry | None = None,
         model_db: ModelCatalog | None = None,
         presets_dir: str | None = None,
+        json_frames: bool = False,
     ) -> None:
         self.ws = ws
+        self.json_frames = json_frames
         self.gate = gate
         #: the server-wide model list (`models` method); None in unit tests
         #: that do not exercise it
@@ -127,7 +132,7 @@ class Connection(Generic[S]):
     # -- transport -------------------------------------------------------
 
     async def send(self, message: dict[str, Any]) -> bool:
-        """One binary frame; the lock keeps concurrent writers (job events
+        """One frame; the lock keeps concurrent writers (job events
         next to request replies) from interleaving partial frames.
 
         Returns False once the socket is gone. A failed write is news about
@@ -145,7 +150,11 @@ class Connection(Generic[S]):
             if self.closed:
                 return False
             try:
-                await self.ws.send_bytes(payload)
+                if self.json_frames:
+                    # a name that is not UTF-8 breaks JSON too: `pack` has replaced it
+                    await self.ws.send_json(unpack(payload))
+                else:
+                    await self.ws.send_bytes(payload)
             except Exception as exc:  # WebSocketDisconnect, ClientDisconnected, OSError
                 self.mark_closed(exc)
                 return False

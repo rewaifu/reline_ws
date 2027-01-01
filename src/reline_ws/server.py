@@ -1,4 +1,4 @@
-"""FastAPI application: one WebSocket endpoint, `/run`.
+"""FastAPI application: `/run` (MessagePack) and the preset picker `/panel` (JSON).
 
 Everything protocol-shaped lives next door: `protocol.py` (frames),
 `session.py` (routing and per-connection state), `handlers/` (methods),
@@ -13,6 +13,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -23,6 +24,7 @@ from .environment import environment
 from .errors import Code, RunError
 from .gate import BusyGate
 from .modeldb import CACHE_NAME, DEFAULT_URL, ModelCatalog, default_cache_dir
+from .panel import serve_panel
 from .pipeline import resolve_path
 from .protocol import FrameError, unpack
 from .runs import RunRegistry
@@ -169,6 +171,18 @@ def create_app(
             "run_id": current.run_id if (current := registry.current()) is not None else None,
             "env": await asyncio.to_thread(environment),
         }
+
+    @app.websocket("/panel")
+    async def panel_endpoint(ws: WebSocket) -> None:
+        if not default_presets:
+            await ws.close()
+            return
+        await ws.accept()
+        conn = Connection(
+            ws, busy_gate, root=default_root, models_dir=default_models,
+            registry=registry, presets_dir=default_presets, json_frames=True,
+        )
+        await serve_panel(conn, Path(default_presets))
 
     @app.websocket("/run")
     async def run_endpoint(ws: WebSocket) -> None:

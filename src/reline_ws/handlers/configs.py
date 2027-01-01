@@ -12,9 +12,13 @@ presets". What the filesystem refuses is raised as it is: `dispatch` names it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import tempfile
+import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..errors import Code, RunError
@@ -27,11 +31,12 @@ logger = logging.getLogger("uvicorn.error")
 
 #: a preset is a few KB of JSON; anything near this is not one
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
+_write_lock = threading.Lock()
 
 
 def config_path(configs_dir: str | None, name: Any) -> str | None:
     """Absolute path of a preset, or None when the request is not acceptable."""
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name:
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name or "\0" in name:
         return None
     if configs_dir is None:
         return None
@@ -44,7 +49,7 @@ def list_names(configs_dir: str | None) -> list[str]:
     with os.scandir(configs_dir) as scan:
         # dotfiles are the writer's own temp files, never presets
         return sorted(
-            entry.name for entry in scan if entry.is_file() and not entry.name.startswith(".")
+            entry.name for entry in scan if entry.is_file(follow_symlinks=False) and not entry.name.startswith(".")
         )
 
 
@@ -61,7 +66,8 @@ def write_text(path: str, content: str) -> None:
     tmp: str | None = None
     try:
         fd, tmp = tempfile.mkstemp(prefix=".preset-", suffix=".tmp", dir=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        # half an emoji in a name is no UTF-8: it stays the JSON escape it came as
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(content)
         # mkstemp is private (0600); a preset is a plain file other tools may read
         os.chmod(tmp, 0o644)
@@ -74,6 +80,49 @@ def write_text(path: str, content: str) -> None:
         if tmp is not None and os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+
+def pipeline_path(editor: Path) -> Path:
+    folder = editor.parent / "pipelines"
+    if folder.is_symlink():
+        raise OSError("pipelines must be a directory, not a symlink")
+    return folder / editor.name
+
+
+def save_config(path: str, content: str) -> None:
+    editor = Path(path)
+    try:
+        data = json.loads(content)
+    except (ValueError, RecursionError):
+        data = None
+    with _write_lock:
+        if not (isinstance(data, dict) and "pipeline" in data and data.get("id") == editor.stem
+                and (editor.name == "draft.json" or editor.name.startswith("user-"))):
+            write_text(path, content)
+            return
+        pipeline = data.pop("pipeline")
+        target = pipeline_path(editor)
+        # Publish the editor file last. A partial pair can never run with
+        # another revision's paths, even after an interrupted Drive write.
+        if isinstance(pipeline, dict):
+            text = json.dumps(pipeline, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            data["pipeline_sha256"] = hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()
+            write_text(str(target), text)
+        elif pipeline is None:
+            data["pipeline_sha256"] = None
+        else:
+            raise _invalid("pipeline must be a map or null")
+        write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        if pipeline is None:
+            target.unlink(missing_ok=True)
+
+
+def delete_config(path: str) -> None:
+    editor = Path(path)
+    with _write_lock:
+        if editor.name == "draft.json" or editor.name.startswith("user-"):
+            pipeline_path(editor).unlink(missing_ok=True)
+        editor.unlink()
 
 
 def _preset_path(conn: "Connection", name: Any) -> str:
@@ -112,11 +161,11 @@ async def handle_write(conn: "Connection", request_id: int, d: dict[str, Any]) -
         raise _invalid("content must be a string")
     if len(content.encode("utf-8")) > MAX_CONFIG_BYTES:
         raise _invalid("content is too large")
-    await asyncio.to_thread(write_text, path, content)
+    await asyncio.to_thread(save_config, path, content)
     await conn.reply(request_id, E_CONFIG_WRITE, {"name": d["name"]})
 
 
 async def handle_delete(conn: "Connection", request_id: int, d: dict[str, Any]) -> None:
     path = _preset_path(conn, d.get("name"))
-    await asyncio.to_thread(os.remove, path)
+    await asyncio.to_thread(delete_config, path)
     await conn.reply(request_id, "ok")

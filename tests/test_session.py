@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -30,6 +31,10 @@ class FakeSocket:
 
     async def send_bytes(self, payload: bytes) -> None:
         self.frames.append(unpack(payload))
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        json.dumps(payload, ensure_ascii=False).encode()
+        self.frames.append(payload)
 
     async def close(self) -> None:
         self.closed = True
@@ -121,6 +126,9 @@ async def scenario(checks: Checks, tmp: str) -> None:
 
     await conn.dispatch({"m": "echo"})
     checks.eq("a frame without id still answers", (socket.last["m"], socket.last["id"]), (E_ECHO, 0))
+
+    await Connection(socket, BusyGate(), json_frames=True).reply(8, "progress", {"label": "p\udce3.png"})
+    checks.eq("a broken file name does not break a JSON frame either", socket.last, {"m": "progress", "id": 8, "d": {"label": "p?.png"}})
 
     # -- ls ------------------------------------------------------------
     await conn.dispatch({"m": "ls", "id": 7, "d": {"path": os.path.join(tmp, "fol")}})

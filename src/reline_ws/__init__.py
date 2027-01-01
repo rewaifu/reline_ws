@@ -7,4 +7,4 @@ frames and progress arithmetic.
 """
 
 #: kept in step with pyproject.toml; reported by `/health`
-__version__ = "0.2.0"
+__version__ = "0.3.0"

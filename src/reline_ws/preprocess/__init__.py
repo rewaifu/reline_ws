@@ -39,7 +39,7 @@ from ..pipeline import (
     visible_files,
 )
 from ..progress import ProgressTracker, Stage, Window
-from .archives import dearchive, find_archives
+from .archives import ARCHIVE_SUFFIXES, dearchive, find_archives
 from .models import install_model, normalize_options, rewrite_upscale_models
 
 logger = logging.getLogger("uvicorn.error")
@@ -122,6 +122,12 @@ def _run_unarchive(state: StepState, folder: str, outputs: Collection[str] = ())
     try:
         to_come = any(holds(folder, output) or holds(output, folder) for output in outputs)
         check_source(folder, folder=True, to_come=to_come)
+        # that was the place of an archive in older versions
+        for suffix in sorted(ARCHIVE_SUFFIXES):
+            archive = os.path.normpath(folder) + suffix
+            if os.path.isfile(archive):
+                message = f"{archive} lies next to {folder}, not in it"
+                state.warnings.append(RunError(Code.ARCHIVE_BESIDE, message, path=archive))
         state.total = len(find_archives(folder, outputs))
         dearchive(folder, on_archive, outputs, state.warnings.append, before_moving)
         # nested archives can push the total up while we unpack

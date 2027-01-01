@@ -99,6 +99,7 @@ class Code(str, Enum):
 
     # -- warnings, the run goes on (`warning`, `done.warnings`) ----------
     OUTPUT_EXISTS = "output_exists"
+    ARCHIVE_BESIDE = "archive_beside"
     ARCHIVES_SAME_NAME = "archives_same_name"
     PAGES_SAME_NAME = "pages_same_name"
     IMAGES_SKIPPED = "images_skipped"

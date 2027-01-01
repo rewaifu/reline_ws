@@ -403,6 +403,30 @@ async def check_same_names(checks: Checks, tmp: str) -> None:
     checks.eq("a broken page is named whatever its extension", skipped["params"]["names"], ["3.heic", "4.jfif", "5.jpe"])
 
 
+async def check_archive_beside(checks: Checks, tmp: str) -> None:
+    root = os.path.join(tmp, "beside")
+    raws, archives = os.path.join(root, "raws"), [os.path.join(root, name) for name in ("raws.rar", "raws.zip")]
+    make_image(os.path.join(raws, "a.png"))
+    os.mkdir(os.path.join(root, "raws.7z"))
+    for path in (*archives, os.path.join(root, "other.zip")):
+        make_zip(path, {"b.png": b""})
+    at = {"section": "preprocess", "index": 0, "node": "unarchive"}
+    want = [{"code": "archive_beside", "params": {"path": path}, "at": at} for path in archives]
+
+    async def told(out: str, *preprocess: dict[str, Any]) -> tuple[str | None, Any]:
+        done = await run({"nodes": [reader("raws"), writer(out)], "preprocess": list(preprocess)}, root=root)
+        return code_of({"d": done}), done.get("warnings")
+
+    unpacking = {"type": "unarchive", "options": {"path": "raws/"}}
+    checks.eq("archives next to the folder to unpack are told", await told("out", unpacking), (None, want))
+    checks.eq("…and stay there", [os.path.isfile(path) for path in archives], [True, True])
+    checks.eq("…but need no words when nothing is to be unpacked", await told("plain"), (None, None))
+    os.remove(os.path.join(raws, "a.png"))
+    checks.eq("archives next to an empty folder are told, too", await told("empty", unpacking), ("no_images", want))
+    os.rmdir(raws)
+    checks.eq("a folder that is not there is told by its error alone", await told("none", unpacking), ("path_not_found", None))
+
+
 # -- models --------------------------------------------------------------------
 
 
@@ -666,6 +690,7 @@ def main() -> int:
         asyncio.run(check_lost_folders(checks, tmp))
         asyncio.run(check_psd(checks, tmp))
         asyncio.run(check_same_names(checks, tmp))
+        asyncio.run(check_archive_beside(checks, tmp))
         check_models(checks, tmp)
         check_downloads(checks, tmp)
         check_archives(checks, tmp)

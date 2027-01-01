@@ -31,6 +31,7 @@
     #reline option:disabled { color:#a3a7b0 }
     @supports (appearance:base-select) {
       #reline select, #reline select::picker(select) { appearance:base-select }
+      #reline select { align-items:center }
       #reline select::picker-icon { display:none }
       #reline select::picker(select) { background:#1b1b1f; color:#e6e7ea; border:1px solid #45454f; border-radius:12px; padding:6px; margin-block:4px; max-height:240px; box-shadow:0 8px 24px #0006; width:anchor-size(width) }
       #reline option:checked { background:#633e41 }
@@ -59,7 +60,7 @@
   <header>
     <div class="identity">
       <div class="brand"><strong>Reline</strong><span class="state">Подключение…</span></div>
-      <div class="node"><span>ID ноды:</span> <code>__NODE_ID__</code></div>
+      <div class="node"><span>ID раннера:</span> <code>__NODE_ID__</code></div>
     </div>
     <div class="actions">
       <button class="language" type="button" lang="en" aria-label="Switch to English">EN</button>
@@ -106,7 +107,7 @@
     language.textContent = language.lang.toUpperCase();
     language.title = t("Switch to English", "Переключить на русский");
     language.setAttribute("aria-label", language.title);
-    get(".node span").textContent = t("ID ноды:", "Node ID:");
+    get(".node span").textContent = t("ID раннера:", "Runner ID:");
     get(".link span").textContent = t("Открыть редактор", "Open editor");
     get(".link").setAttribute("aria-label", t("Открыть веб-редактор в новой вкладке", "Open editor in a new tab"));
     get("label").textContent = t("Конфиг на Google Диске", "Config on Google Drive");

@@ -23,7 +23,7 @@ Launch parameters — where this machine reads and writes:
 
 | Flag        | Environment          | Default           | Meaning                                                          |
 | ----------- | -------------------- | ----------------- | ---------------------------------------------------------------- |
-| `--root`    | `RELINE_ROOT`        | *(unset)*         | base for every relative path in a config                         |
+| `--root`    | `RELINE_ROOT`        | *(unset)*         | existing folder, the base for every relative path in a config    |
 | `--models`  | `RELINE_MODELS_DIR`  | `/content/models` | where `download` installs models and installed ones are searched |
 | `--host`    | `RELINE_HOST`        | `0.0.0.0`         | interface to bind                                                |
 | `--port`    | `RELINE_PORT`        | `8000`            | port to bind                                                     |
@@ -80,10 +80,10 @@ Two rules for whoever changes this code:
 What is refused before anything runs: an upscale this machine may not do (before its model is
 downloaded), an empty path (joined onto `--root` it would *be* the root), a preprocessor this version
 does not know, a chain without a reader or a writer, two of either in a row, a writer above the
-first reader, a reader folder that is not there (unless an archive or an earlier writer makes it),
-an output folder that is the folder of the images, however the two paths are written, and `cleandir`
-on a folder that holds the root, the models, the saved presets or the images the run is about to
-read (links are followed).
+first reader, a path under a root that is not there (most likely its disk is not mounted), a reader
+folder that is not there (unless an archive or an earlier writer makes it), an output folder that is
+the folder of the images, however the two paths are written, and `cleandir` on a folder that holds
+the root, the models, the saved presets or the images the run is about to read (links are followed).
 
 An output folder that has files in it and is not emptied by `cleandir` is left alone: the result goes
 to the first free of `output_1`, `output_2`…, and the user gets a warning. Only the root itself is

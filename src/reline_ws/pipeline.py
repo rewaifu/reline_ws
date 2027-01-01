@@ -519,6 +519,22 @@ def check_folders(nodes: list[dict]) -> None:
         results.append(path)
 
 
+def check_root(nodes: list[dict], root: str | None) -> None:
+    """Refuse a path under a root that is not there: most likely its disk is not mounted, and
+    the result would go to the disk of the machine."""
+    for position, item in enumerate(nodes):
+        options = item.get("options")
+        path = options.get("path") if isinstance(options, dict) else None
+        if root is None or not isinstance(path, str) or not holds(root, path):
+            continue
+        with located(**place_of("nodes", item, position)):
+            try:
+                os.stat(root)
+            except FileNotFoundError:
+                message = f"the root folder is not there: {root}"
+                raise RunError(Code.DRIVE_NOT_MOUNTED, message, path=root) from None
+
+
 def check_model(options: dict) -> None:
     """Refuse an upscale without a model file. Handed to torch, a bare name comes
     back as `Unsupported model file extension .`, which explains nothing."""
@@ -587,7 +603,7 @@ class FolderReader(FolderReaderNode):
 
 class FolderWriter(FolderWriterNode):
     """Upstream makes the folder right in the constructor, so a refused run left it
-    behind: `MyDrive/raws/output` in a Colab where the Drive has yet to be mounted, or
+    behind: `MyDrive/raws/output` where the disk has yet to be mounted, or
     `raws` itself, which then passed for a folder without images. Here the folder is up
     to `make_folders`. Nor is it made again in the middle of a run: it went away with its
     disk, and the other half of the book would land elsewhere."""

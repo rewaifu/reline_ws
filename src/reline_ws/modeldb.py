@@ -1,7 +1,7 @@
 """The model database: the list of upscale models a client may pick and download.
 
 The list lives at a public URL (`https://mdb.yor.ovh/v1/files`). Whether that
-URL is reachable depends on *where* a machine is — a Colab VM, a home server
+URL is reachable depends on *where* a machine is — a cloud VM, a home server
 and a browser behind a school firewall each see a different internet — so the
 runner fetches it and the client asks the runner. The deployment decides the
 access, not whoever opens the page.

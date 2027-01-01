@@ -42,6 +42,7 @@ from ..pipeline import (
     check_input,
     check_order,
     check_readers,
+    check_root,
     make_folders,
     place_outputs,
     sources_of,
@@ -282,6 +283,7 @@ async def _work(
     await in_worker(check_order, nodes)
     await in_worker(check_device, nodes)
     await in_worker(check_folders, nodes)
+    await in_worker(check_root, nodes, root)
     # `cleandir` goes last, wherever the config has it: it deletes the previous result,
     # so everything that can refuse the run has to come before it. A folder is unpacked
     # before the folders inside it: they may come out of its archives

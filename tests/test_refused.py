@@ -117,7 +117,7 @@ async def check_refusals(checks: Checks, tmp: str) -> None:
 
 
 async def check_layouts(checks: Checks, tmp: str) -> None:
-    # -- the Drive is not mounted yet: the paths the UI starts with ----------------------
+    # -- nothing is there yet: the paths the UI starts with ------------------------------
     drive = os.path.join(tmp, "MyDrive")
     os.makedirs(drive)
     done = await run({"nodes": [reader("raws"), writer("raws/output")]}, root=drive)
@@ -129,7 +129,7 @@ async def check_layouts(checks: Checks, tmp: str) -> None:
     checks.eq("…the same for the backgrounds of a PSD", (code_of({"d": done}), done["failure"]["at"]["section"], tree(drive)), ("path_not_found", "postprocess", before))
     make_image(os.path.join(drive, "raws", "output", "old.png"))
     done = await run({"nodes": [reader("raws"), writer("raws/output")], "preprocess": clean("raws/output")}, root=drive)
-    checks.eq("with the Drive in place the output is emptied and filled", (done["ok"], tree(drive)), (True, ["raws", "raws/a.png", "raws/output", "raws/output/a.png"]))
+    checks.eq("with the pages in place the output is emptied and filled", (done["ok"], tree(drive)), (True, ["raws", "raws/a.png", "raws/output", "raws/output/a.png"]))
 
     # -- the only images are the ones about to go ----------------------------------------
     root = os.path.join(tmp, "inside")
@@ -297,6 +297,32 @@ async def check_lost_drive(checks: Checks, tmp: str) -> None:
     checks.eq("the way up to a missing folder ends at the top", (done.get("error"), looked[-1]), (None, os.path.abspath(os.sep)))
 
 
+async def check_missing_root(checks: Checks, tmp: str) -> None:
+    machine = os.path.join(tmp, "machine")
+    disk, raws = os.path.join(machine, "disk"), os.path.join(machine, "raws")
+    root = os.path.join(disk, "root")
+    make_image(os.path.join(raws, "a.png"))
+    pack(os.path.join(raws, "ch1.zip"), "b.png")
+    before = tree(machine)
+    config = {"nodes": [reader(raws), writer("out")], "preprocess": [unarchive(raws)]}
+    for name, nodes, index in (("writer", config["nodes"], 1), ("reader", [reader("raws"), writer("out")], 0)):
+        done = await run({**config, "nodes": nodes}, root=root)
+        seen = (code_of({"d": done}), done["failure"]["params"], done["failure"]["at"]["index"], tree(machine))
+        checks.eq(f"a {name} on a disk that is not mounted: nothing is unpacked or made", seen, ("drive_not_mounted", {"path": root}, index, before))
+    done = await run({"nodes": [reader(raws), writer(os.path.join(machine, "out"))]}, root=root)
+    checks.eq("…but not for the folders of the machine itself", (done.get("error"), os.listdir(os.path.join(machine, "out"))), (None, ["a.png"]))
+    os.makedirs(root)
+    os.chmod(disk, 0)
+    try:
+        if not os.path.exists(root):
+            done = await run(config, root=root)
+            checks.eq("…and a root without permission is not taken for a missing one", code_of({"d": done}), "no_permission")
+    finally:
+        os.chmod(disk, 0o755)
+    done = await run(config, root=root)
+    checks.eq("a mounted disk gets the pages", (done.get("error"), "a.png" in os.listdir(os.path.join(root, "out"))), (None, True))
+
+
 async def start(conn: Connection, config: Config, root: str) -> dict[str, Any]:
     """`run` over a connection at hand."""
     await conn.dispatch({"m": "start", "id": 1, "d": {"pipeline": config, "root": root}})
@@ -420,6 +446,7 @@ def main() -> int:
         asyncio.run(check_links(checks, tmp))
         asyncio.run(check_first(checks, tmp))
         asyncio.run(check_lost_drive(checks, tmp))
+        asyncio.run(check_missing_root(checks, tmp))
         asyncio.run(check_presets(checks, tmp))
         asyncio.run(check_stop(checks, tmp))
         check_stop_at_work(checks, tmp)

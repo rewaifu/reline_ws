@@ -57,6 +57,7 @@ class Code(str, Enum):
     NO_PERMISSION = "no_permission"
     DISK_FULL = "disk_full"
     STORAGE_LOST = "storage_lost"
+    DRIVE_NOT_MOUNTED = "drive_not_mounted"
     NO_IMAGES = "no_images"
     IMAGES_UNREADABLE = "images_unreadable"
 
@@ -180,7 +181,7 @@ _BY_ERRNO = {
     errno.ENOTDIR: Code.PATH_CONFLICT,
     errno.EISDIR: Code.PATH_CONFLICT,
     errno.EEXIST: Code.PATH_CONFLICT,
-    # a mount that went away: Google Drive in a Colab, a network share, a USB disk
+    # a mount that went away: Google Drive, a network share, a USB disk
     errno.EIO: Code.STORAGE_LOST,
     errno.ENODEV: Code.STORAGE_LOST,
     errno.ENOTCONN: Code.STORAGE_LOST,

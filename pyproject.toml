@@ -12,6 +12,7 @@ dependencies = [
     "fastapi[standard]>=0.129.0",
     "msgpack>=1.2.2",
     "patool>=4.1.0",
+    "pepeline>=1.4.0",
     "reline>=1.5.3",
     "resr>=1.1.1",
     "uvicorn>=0.40.0",

@@ -26,7 +26,7 @@ from .gate import BusyGate
 from .modeldb import CACHE_NAME, DEFAULT_URL, ModelCatalog, default_cache_dir
 from .panel import serve_panel
 from .pipeline import resolve_path
-from .protocol import FrameError, unpack
+from .protocol import M_MODELS, FrameError, unpack
 from .runs import RunRegistry
 from .session import Connection
 
@@ -196,6 +196,7 @@ def create_app(
             model_db=catalog,
             presets_dir=default_presets,
         )
+        waiting_for_database: set[asyncio.Task[None]] = set()
         try:
             while True:
                 try:
@@ -214,10 +215,17 @@ def create_app(
                         ),
                     )
                     continue
-                await conn.dispatch(message)
+                if message.get("m") == M_MODELS:
+                    task = asyncio.create_task(conn.dispatch(message))
+                    waiting_for_database.add(task)
+                    task.add_done_callback(waiting_for_database.discard)
+                else:
+                    await conn.dispatch(message)
         except Exception:
             logger.exception("ws handler error")
         finally:
+            for task in waiting_for_database:
+                task.cancel()
             await conn.shutdown()
 
     return app

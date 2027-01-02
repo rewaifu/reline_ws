@@ -13,7 +13,8 @@ from _harness import Checks, finish
 
 from reline_ws.gate import BusyGate
 from reline_ws.modeldb import ModelCatalog, ModelDbError, parse_files
-from reline_ws.protocol import E_ERROR, E_MODELS
+from reline_ws.protocol import E_ERROR, E_MODELS, pack, unpack
+from reline_ws.server import create_app
 from reline_ws.session import Connection
 from test_session import FakeSocket
 
@@ -214,6 +215,41 @@ async def check_method(checks: Checks, tmp: str) -> None:
     checks.eq("a runner without a catalog says so", bare.ws.last["m"], E_ERROR)  # type: ignore[attr-defined]
 
 
+async def check_socket(checks: Checks, tmp: str) -> None:
+    clock, network = Clock(), Network()
+    network.delay = 0.5
+    app = create_app(root=tmp, model_db=make_catalog(os.path.join(tmp, "s"), network, clock))
+    said: asyncio.Queue[Any] = asyncio.Queue()
+    heard: asyncio.Queue[Any] = asyncio.Queue()
+    scope = {"type": "websocket", "path": "/run", "query_string": b"", "headers": []}
+    client = asyncio.create_task(app(scope, said.get, heard.put))
+    said.put_nowait({"type": "websocket.connect"})
+    await heard.get()
+
+    def say(method: str, **d: Any) -> None:
+        frame = pack({"m": method, "id": 1, "d": d})
+        said.put_nowait({"type": "websocket.receive", "bytes": frame})
+
+    async def hear() -> Any:
+        return unpack((await heard.get())["bytes"])["m"]
+
+    say("models")
+    say("ls", path="./")
+    say("echo")
+    answers = [await hear() for _ in range(3)]
+    checks.eq("a slow database holds up the models alone", answers, ["ls", "echo", "models"])
+
+    clock.now += 700
+    say("models")
+    say("ls", path="./")
+    await hear()
+    said.put_nowait({"type": "websocket.disconnect", "code": 1001})
+    await client
+    others = asyncio.all_tasks() - {asyncio.current_task()}
+    ended = await asyncio.gather(*others, return_exceptions=True)
+    checks.eq("only the shared request goes on once the client has left", ended, [True])
+
+
 def main() -> int:
     checks = Checks("modeldb")
     print("modeldb:", flush=True)
@@ -223,6 +259,7 @@ def main() -> int:
         asyncio.run(check_catalog(checks, os.path.join(tmp, "catalog")))
         asyncio.run(check_failures(checks, tmp))
         asyncio.run(check_method(checks, tmp))
+        asyncio.run(asyncio.wait_for(check_socket(checks, tmp), 30))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return finish(checks)

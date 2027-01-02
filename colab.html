@@ -91,7 +91,7 @@
   const language = get(".language");
   const result = get(".result"), bar = get("progress"), alert = get(".alert");
   let files = {}, chosen, busy = false, turned = -700, pending = false, connected = false, lastRun, stopping;
-  let loaded = false, reconnecting = false, report, error = "";
+  let loaded = false, reconnecting = false, report, ready = [], error = "";
   const t = (ru, en) => root.lang === "en" ? en : ru;
   const errors = {
     "Не указан ID запуска.": "Missing run ID.",
@@ -163,7 +163,9 @@
     if (!busy || stopping !== data.run_id) stopping = undefined;
     // the runner forgets a run in five minutes, its outcome stays here
     if (busy || data.result || (lastRun && !report?.result)) report = data;
-    if (data.run_id && data.run_id !== lastRun) error = "";
+    if (data.run_id && data.run_id !== lastRun) { error = ""; ready = []; }
+    const warnings = data.warnings ?? data.result?.warnings;
+    if (warnings) ready = warnings.filter(w => w.code === "pages_ready").map(w => w.params);
     lastRun = data.run_id;
     renderResult();
     update();
@@ -171,10 +173,11 @@
   function renderResult() {
     if (!report) return;
     const p = report.progress || {};
+    const skipped = ready.map(({count, total}) => t(`Пропущено готовых страниц: ${count} из ${total}`, `Finished pages skipped: ${count} of ${total}`));
     bar.hidden = !busy;
     if (busy) {
       bar.value = p.percent ?? 0;
-      result.textContent = [p.label || t("Обработка", "Processing"), `${bar.value}%`, p.total && `${p.done} / ${p.total}`].filter(Boolean).join(" · ");
+      result.textContent = [p.label || t("Обработка", "Processing"), `${bar.value}%`, p.total && `${p.done} / ${p.total}`, ...skipped].filter(Boolean).join(" · ");
     } else if (report.status === "idle") {
       result.textContent = t("Нет данных о предыдущем запуске. Проверьте результат на Диске.", "Previous run unavailable. Check Google Drive for results.");
     } else if (report.result) {
@@ -184,6 +187,7 @@
       const count = broken.reduce((sum, p) => sum + p.count, 0), names = broken.flatMap(p => p.names);
       result.textContent = !ok && !cancelled ? `${t("Ошибка", "Error")}: ${error}` : [
         ok ? t("Готово.", "Done.") : t("Обработка остановлена.", "Processing stopped."),
+        ...skipped.map(text => `${text}.`),
         count && `${t("Не открылись и пропущены", "Could not be opened and were skipped")} (${count}): ${names.slice(0, 5).join(", ")}${count > 5 ? "…" : "."}`,
         beside.length ? t("Прошлые результаты остались на месте, папка этого запуска: ", "Earlier results are kept, the folder of this run: ") + beside.join(", ")
           : ok && t("Результат сохранён по пути из конфига.", "Output saved to the path in the config."),

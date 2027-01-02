@@ -156,6 +156,38 @@ async def scenario(checks: Checks) -> None:
     await downloader.open_stage(Stage.READ, Window(0.0, 0.0))
     checks.eq("a stage without a share of the bar does not inherit it", (recorder2.last["percent"], "eta" in recorder2.last), (30, False))
 
+    clock3 = FakeClock()
+    recorder3 = Recorder()
+    pages = ProgressTracker(recorder3, request_id=3, clock=clock3)
+    clock3.advance(8.0)
+    await pages.open_stage(Stage.PROCESS, image_window, label="Sharp", node="sharp", total=3)
+    await pages.update(done=0)
+    for pause, done in ((0.05, 1), (0.17, 2)):
+        clock3.advance(pause)
+        await pages.update(done=done)
+    frames = recorder3.progress
+    told = [frame["done"] for frame in frames]
+    checks.eq("the first page is told at once, the second in its turn", told, [0, 1, 2])
+    told = [("rate" in frame, "eta" in frame) for frame in frames]
+    checks.eq("…and one page makes no speed", told, [(False, True), (False, False), (True, True)])
+
+    await pages.open_stage(Stage.PROCESS, image_window, label="Sharp", node="sharp", total=1000)
+    for done in range(1, 1001):
+        clock3.advance(0.01)
+        await pages.update(done=done)
+    last = recorder3.last
+    checks.eq("the last page is told at once too", (last["done"], last["percent"]), (1000, 100))
+    frames = [frame for frame in recorder3.progress if frame["total"] == 1000]
+    checks.true("…and the pages between them wait", len(frames) <= 53)
+
+    await pages.open_bar(Stage.READ, label="Folder Writer PSD", node="psd_compose")
+    await pages.tick()
+    checks.eq("the next bar lets the full one be seen", recorder3.last, last)
+    clock3.advance(0.25)
+    await pages.tick()
+    shown = (recorder3.last["percent"], recorder3.last["label"])
+    checks.eq("…and comes a moment later", shown, (0, "Folder Writer PSD"))
+
 
 def run_tracker_checks(checks: Checks) -> None:
     asyncio.run(scenario(checks))

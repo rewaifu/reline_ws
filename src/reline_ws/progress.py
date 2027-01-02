@@ -184,9 +184,11 @@ class ProgressTracker:
         await self._emit(now, force=True)
 
     async def open_bar(self, stage: Stage, *, label: str, node: str, total: int = 0) -> None:
-        """Enter a stage that has the bar to itself: it starts from zero, `elapsed` goes on."""
+        """Enter a stage that has the bar to itself: it starts from zero, `elapsed` goes on.
+        The bar before it has just become full: that is seen first, `tick` sends this one."""
         self._percent = 0.0
-        await self.open_stage(stage, Window(0.0, 100.0), label=label, node=node, total=total)
+        window = Window(0.0, 100.0)
+        await self.open_stage(stage, window, label=label, node=node, total=total, force=False)
 
     async def open_stage(
         self,
@@ -196,6 +198,7 @@ class ProgressTracker:
         label: str | None = None,
         node: str | None = None,
         total: int = 0,
+        force: bool = True,
     ) -> None:
         """Enter a stage: resets the stage counters and announces the step
         before its first number arrives, so the UI can name what runs now."""
@@ -212,7 +215,7 @@ class ProgressTracker:
         self._percent = self._stage_start_percent
         self._bytes_done = 0
         self._bytes_total = 0
-        await self._emit(now, force=True)
+        await self._emit(now, force=force)
 
     async def update(
         self,
@@ -237,6 +240,7 @@ class ProgressTracker:
         last one of a step, which carry the totals and must not be swallowed by
         a fast step that ran inside one throttle interval."""
         now = self._clock()
+        before = self._done
         if stage is not None:
             self._stage = stage
         if done is not None:
@@ -253,10 +257,13 @@ class ProgressTracker:
             self._bytes_total = max(bytes_total, 0)
         target = self._stage_percent()
         self._percent = max(self._percent, target)
-        await self._emit(now, force=force)
+        first_or_last = self._done > before and (before == 0 or self._done == self._total)
+        await self._emit(now, force=force or first_or_last)
 
     async def tick(self) -> None:
         """Nothing new is finished: only `elapsed` goes on, or the time left would grow."""
+        if self._done == 0:
+            return await self._emit(self._clock())
         await self._send("progress", self._last_frame | {"elapsed": round(self.elapsed, 1)})
 
     def _stage_percent(self) -> float:
@@ -314,7 +321,10 @@ class ProgressTracker:
     async def _emit(self, now: float, *, force: bool = False) -> None:
         if not force and now - self._last_sent < MIN_INTERVAL_S:
             return
-        self._last_sent = now
+        # the first page of a stage goes out of turn, and it is too soon for a speed
+        early = 0 < self._done < self._total and now - self._stage_started < MIN_INTERVAL_S
+        if not early:
+            self._last_sent = now
         percent = int(min(max(self._percent, 0.0), 100.0))
         # monotone on the wire even when a stage reports a rounded step back
         self._percent = max(self._percent, float(percent))
@@ -335,10 +345,10 @@ class ProgressTracker:
             payload["bytes_done"] = self._bytes_done
         if self._bytes_total > 0:
             payload["bytes_total"] = self._bytes_total
-        rate = self._unit_rate(now)
+        rate = None if early else self._unit_rate(now)
         if rate is not None:
             payload["rate"] = round(rate, 1)
-        percent_rate = self._percent_rate(now)
+        percent_rate = None if early else self._percent_rate(now)
         if percent_rate is not None and percent_rate > 0 and percent < 100:
             payload["eta"] = round((100.0 - percent) / percent_rate, 1)
         self._last_frame = payload

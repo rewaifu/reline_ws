@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from typing import Any, cast
 
-from pepeline import ImgColor
+from pepeline import ImgColor, save
 from reline.nodes import (
     INTERNAL_REGISTRY,
     FileReaderNode,
@@ -56,10 +56,12 @@ from .progress import ProgressTracker, Stage, Window
 from .postprocess import (
     IMAGE_EXTENSIONS,
     READABLE_EXTENSIONS,
+    UNFINISHED,
     is_readable,
     natural_key,
     page_names,
     run_postprocess,
+    whole_file,
 )
 
 logger = logging.getLogger("uvicorn.error")
@@ -171,7 +173,9 @@ def is_picture(path: str) -> bool:
     """By the name alone. `._001.png` is what macOS keeps next to `001.png` on a disk of
     another system."""
     name = os.path.basename(path)
-    return os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS and not name.startswith("._")
+    if name.startswith(("._", UNFINISHED)):
+        return False
+    return os.path.splitext(name)[1].lower() in PICTURE_EXTENSIONS
 
 
 def is_visible(path: str) -> bool:
@@ -647,8 +651,12 @@ class FolderWriter(FolderWriterNode):
 
     def single_process(self, file: ImageFile) -> None:
         os.stat(self.options.path)
-        super().single_process(file)
-        self.written.append(os.path.join(cast(str, file.dir), f"{file.basename}.{self.options.format}"))
+        page = os.path.join(cast(str, file.dir), f"{file.basename}.{self.options.format}")
+        path = os.path.join(os.path.abspath(self.options.path), page)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with whole_file(path) as part:
+            save(file.data, part)
+        self.written.append(page)
 
 
 def make_folders(steps: list[PlanStep]) -> None:

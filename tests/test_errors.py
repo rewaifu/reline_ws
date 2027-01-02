@@ -31,11 +31,10 @@ import pepeline
 import torch
 
 from _harness import Checks, finish, no_access
-from reline.nodes.folder_writer import node as folder_writer
 from reline.static import ImageFile
 from resr.tiling import ExactTileSize, MaxTileSize, NoTiling, process_tiles
 
-from reline_ws import patches
+from reline_ws import patches, pipeline
 from reline_ws.errors import MAX_DETAIL, MAX_FILES, Code, RunError, explain, in_worker, located
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import PipelineWs, PlanStep, check_device, holds, images_skipped, sources_of
@@ -327,14 +326,15 @@ async def check_lost_folders(checks: Checks, tmp: str) -> None:
         make_image(os.path.join(raws, f"{name}.png"))
         make_image(os.path.join(more, f"{name}.png"))
     nodes = [reader(raws), writer(scans), reader(more), writer(last)]
+    write = pipeline.FolderWriter.single_process
     for index, folder in ((1, scans), (0, raws), (2, more), (3, last)):
 
-        def save_and_lose(data: Any, path: str) -> None:
-            pepeline.save(data, path)
+        def write_and_lose(node: pipeline.FolderWriter, file: ImageFile) -> None:
+            write(node, file)
             if os.path.exists(folder):
                 os.rename(folder, f"{folder}_away")
 
-        with mock.patch.object(folder_writer, "save", save_and_lose):
+        with mock.patch.object(pipeline.FolderWriter, "single_process", write_and_lose):
             done = await run({"nodes": nodes})
         checks.eq(f"a folder that goes away after the first page is named: nodes[{index}]", (code_of({"d": done}), done["failure"]["params"], done["failure"]["at"]["index"]), ("path_not_found", {"path": folder}, index))
         os.rename(f"{folder}_away", folder)

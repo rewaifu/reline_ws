@@ -17,15 +17,17 @@ import time
 from typing import Any
 from unittest import mock
 
+import pepeline
+
 from _harness import Checks, finish, no_access
 
-from reline_ws import patches
+from reline_ws import patches, pipeline
 from reline_ws.gate import BusyGate
 from reline_ws.pipeline import place_outputs
 from reline_ws.preprocess import archives
 from reline_ws.session import Connection
 from test_errors import make_image, reader, run, writer
-from test_refused import Config, clean, everything, pack, psd, put, start, unarchive
+from test_refused import Config, clean, everything, pack, psd, put, start, tree, unarchive
 from test_session import FakeSocket, code_of
 
 
@@ -364,6 +366,49 @@ async def check_helpers(checks: Checks, tmp: str) -> None:
     checks.eq("…also one behind a link", {folder for folder in pages(root) if folder.startswith("shortcut")}, {"shortcut_1/ch"})
 
 
+async def check_unfinished(checks: Checks, tmp: str) -> None:
+    root = os.path.join(tmp, "unfinished")
+    longest = f"{'a' * 251}.png"
+    for page in ("raws/a.png", f"long/{longest}"):
+        make_image(os.path.join(root, page))
+
+    def copied(owner: Any, name: str) -> Any:
+        """Copies the result when the file is written, but has yet to get its name."""
+        work = getattr(owner, name)
+
+        def work_and_copy(*args: Any, **more: Any) -> None:
+            work(*args, **more)
+            shutil.copytree(os.path.join(root, "out"), os.path.join(root, f"killed_{name}"))
+
+        return mock.patch.object(owner, name, work_and_copy)
+
+    config = {"nodes": [reader("raws"), writer("out")], "postprocess": psd("out", "raws")}
+    with copied(pipeline, "save"), copied(pepeline, "compose_psd"):
+        await run(config, root=root)
+    for name, source, out, want in (
+        ("half a page of a killed runner is not read", "killed_save", "one", ("no_images", [])),
+        ("…nor is half a PSD", "killed_compose_psd", "two", (None, ["a.png"])),
+        ("…and the next run writes there", "raws", "killed_save", (None, ["a.png"])),
+        ("the longest name there may be fits", "long", "three", (None, [longest])),
+    ):
+        done = await run({"nodes": [everything(source), writer(out)]}, root=root)
+        checks.eq(name, (code_of({"d": done}), tree(os.path.join(root, out))), want)
+
+    def no_space(_data: Any, path: str) -> None:
+        put(path, b"half a page")
+        raise BaseException("No space left on device (os error 28)")
+
+    with mock.patch.object(pipeline, "save", no_space):
+        done = await run({"nodes": [reader("raws"), writer("full")]}, root=root)
+    left = (code_of({"d": done}), tree(os.path.join(root, "full")))
+    checks.eq("a page that does not fit on the disk leaves nothing", left, ("disk_full", []))
+    taken = os.path.join(root, "taken")
+    os.makedirs(os.path.join(taken, "a.png"))
+    failure = (await run({"nodes": [reader("raws"), writer("taken")]}, root=root))["failure"]
+    left = (failure["params"], failure["at"]["image"], tree(taken))
+    checks.eq("…nor does one whose name is taken", left, ({"path": taken}, "a", ["a.png"]))
+
+
 async def check_frames(checks: Checks, tmp: str) -> None:
     """A warning comes as it happens, and whoever joins later gets it as well."""
     root = os.path.join(tmp, "frames")
@@ -410,7 +455,16 @@ def main() -> int:
     patches.apply()
     tmp = tempfile.mkdtemp(prefix="reline_ws_outputs_")
     try:
-        for check in (check_twice, check_emptied, check_deleted, check_names, check_unknown, check_helpers, check_frames):
+        for check in (
+            check_twice,
+            check_emptied,
+            check_deleted,
+            check_names,
+            check_unknown,
+            check_helpers,
+            check_unfinished,
+            check_frames,
+        ):
             asyncio.run(check(checks, tmp))
     finally:
         logging.disable(logging.NOTSET)

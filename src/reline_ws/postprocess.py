@@ -24,8 +24,8 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import Collection
-from contextlib import suppress
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -55,6 +55,8 @@ def _pepeline() -> Any:
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 #: what counts as a page, the folder reader opens all of these
 READABLE_EXTENSIONS = (*IMAGE_EXTENSIONS, ".gif", ".jfif", ".jpe", ".psb", ".psd")
+#: how the name of a file begins until all of it is written
+UNFINISHED = ".reline.part-"
 
 
 def natural_key(name: str) -> list[int | str]:
@@ -64,6 +66,24 @@ def natural_key(name: str) -> list[int | str]:
 
 def is_readable(path: str) -> bool:
     return path.lower().endswith(READABLE_EXTENSIONS)
+
+
+@contextmanager
+def whole_file(path: str) -> Iterator[str]:
+    """Gives another name to write to, and the file gets its own when all of it is there: half a
+    page, left by a runner that was killed, must not pass for a whole one."""
+    folder, name = os.path.split(path)
+    # only the end of the name, a long one would not fit
+    part = os.path.join(folder, UNFINISHED + name[-60:])
+    try:
+        yield part
+        os.replace(part, path)
+    except BaseException as exc:
+        with suppress(OSError):
+            os.remove(part)
+        if isinstance(exc, OSError) and exc.filename == part:
+            del exc.filename
+        raise
 
 
 def page_names(paths: list[str]) -> dict[str, str]:
@@ -89,7 +109,8 @@ def _collect_stems(folder: str, state: "PostState", pages: Collection[str]) -> d
     found: dict[str, str] = {}
     own: dict[str, str] = {}
     try:
-        entries = sorted(os.listdir(folder), key=natural_key)
+        names = [name for name in os.listdir(folder) if not name.startswith(UNFINISHED)]
+        entries = sorted(names, key=natural_key)
     except OSError as exc:
         logger.warning("postprocess: cannot list %s: %s", folder, exc)
         return found
@@ -201,14 +222,8 @@ def _run_postprocess(
             # is the canvas itself — without it the binding passes 0x0 and
             # any non-Original fit would crush the overlay to 1x1.
             bh, bw = background.shape[0], background.shape[1]
-            compose_psd(
-                background,
-                foreground,
-                psd_path,
-                fit=fit,
-                fit_width=bw,
-                fit_height=bh,
-            )
+            with whole_file(psd_path) as part:
+                compose_psd(background, foreground, part, fit=fit, fit_width=bw, fit_height=bh)
         except BaseException as exc:  # a Rust panic is not an `Exception`
             error = explain(exc, path=psd_path)
             if error.code in _HOPELESS:

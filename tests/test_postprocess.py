@@ -58,7 +58,7 @@ async def check_chapters(checks: Checks, tmp: str) -> None:
     with open(os.path.join(raws, "cover.png"), "wb") as torn:
         torn.write(b"not a picture")
     draw(clean, 8, {"1.png": 110, "2.png": 115, "ch1/1.png": 120, "ch1/deep/1.png": 130})
-    draw(clean, 8, {"cover.png": 140})
+    draw(clean, 8, {"cover.png": 140, "ch2/.reline.part-1.png": 150})
     draw(root, 32, {"1.jpeg": 200, "cover.png": 210})
     pages = {name: (grey, grey) for name, grey in greys.items()}
     psds = {"psd/1.psd": (10, 110), "psd/ch1/1.psd": (20, 120), "psd/ch1/deep/1.psd": (30, 130)}

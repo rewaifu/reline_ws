@@ -209,7 +209,7 @@ async def check_runs(checks: Checks, tmp: str) -> None:
     done = await run({"nodes": [reader(source), halftone, writer(target)]})
     checks.eq("a panic in a node ends the run", (done["ok"], code_of({"d": done})), (False, "node_failed"))
     at = dict(done["failure"]["at"])
-    checks.true("…naming the image (a folder comes in no particular order)", at.pop("image") in ("a", "b"))
+    checks.eq("…naming the image", at.pop("image"), "a")
     checks.eq("…the node and the progress", at, {"section": "nodes", "index": 1, "node": "halftone", "done": 0, "total": 2})
     checks.true("…with the traceback for a developer", "PanicException" in done["failure"]["detail"])
     checks.true("…and what the machine runs", {"version", "python", "torch", "reline", "pepeline", "device"} <= done["failure"]["env"].keys())

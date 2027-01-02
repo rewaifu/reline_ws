@@ -629,7 +629,9 @@ class FolderReader(FolderReaderNode):
         return super()._scandir(dir_path)
 
     def single_process(self, _: object) -> Pages:
-        return Pages(self._scandir(self.dir_path), self.dir_path, self.mode)
+        files = self._scandir(self.dir_path)
+        files.sort(key=lambda path: [natural_key(name) for name in path.split(os.sep)])
+        return Pages(files, self.dir_path, self.mode)
 
 
 class FolderWriter(FolderWriterNode):

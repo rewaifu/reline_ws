@@ -136,6 +136,16 @@ def main() -> int:
     checks.eq("a reader with a writer passes", len(PipelineWs.build([reader, writer]).steps), 2)
     checks.eq("nothing to chain is not an error here", len(PipelineWs.build([]).steps), 0)
 
+    # -- the order of the pages -----------------------------------------
+    names = "1.png 2.png 10.png ch1/2.png ch1/10.png ch1.5/1.png ch2/1.png ch10/1.png".split()
+    for name in names:
+        os.makedirs(os.path.dirname(os.path.join(source, name)), exist_ok=True)
+        open(os.path.join(source, name), "wb").close()
+    everything = {"type": "folder_reader", "options": {"path": source, "recursive": True}}
+    node = cast(Any, PipelineWs.build([everything, writer]).steps[0].node)
+    found = [os.path.relpath(path, source) for path in node.single_process(None).image_paths]
+    checks.eq("the pages go chapter by chapter, the way a person counts them", found, names)
+
     # -- per-image chain ------------------------------------------------
     steps, nodes = fake_steps([0.01, 0.06, 0.01])
     timings = [0.0] * len(steps)

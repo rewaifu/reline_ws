@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -102,6 +104,7 @@ def main() -> int:
 
     # -- a chain that cannot write is refused, not silently green --------
     work = tempfile.mkdtemp(prefix="reline_ws_steps_")
+    atexit.register(shutil.rmtree, work, ignore_errors=True)
     source = os.path.join(work, "in")
     target = os.path.join(work, "out")
     os.makedirs(source, exist_ok=True)

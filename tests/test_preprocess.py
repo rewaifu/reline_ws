@@ -321,6 +321,23 @@ def main() -> int:
         make_zip(archive, {"4x_g.ckpt": b"weights-g"})
         checks.eq("…or an archive hold one", install_model(models, "4x_g", "file://" + archive), os.path.join(models, "4x_g.ckpt"))
 
+        disk = os.path.join(tmp, "disk")
+        lay_out(disk, {"4x_f.ckpt.part": b"left by a killed runner"})
+        at_work: list[str] = []
+        seen: list[int] = []
+
+        def slowly(source: str, target: str) -> None:
+            at_work.append(source)
+            seen.append(len(at_work))
+            time.sleep(0.3)
+            shutil.copyfile(source, target)
+            at_work.pop()
+
+        with mock.patch.object(shutil, "move", slowly), ThreadPoolExecutor() as pool:
+            list(pool.map(install_model, [disk] * 2, ["4x_f"] * 2, ["file://" + raw] * 2))
+        checks.eq("a start waits for the copy that a stopped run goes on with", max(seen), 1)
+        checks.eq("…and the model is all that is left", files_in(disk), ["4x_f.ckpt"])
+
         error = checks.fails("a missing model without a url is an error", "model_not_found", install_model, models, "4x_missing", None)
         checks.eq("…that names the model", error.params["model"], "4x_missing")
 

@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from http.client import HTTPException
@@ -187,18 +188,22 @@ def _not_a_model(name: str, url: str, reason: str) -> RunError:
     )
 
 
+#: a stopped run leaves its copy running, the next one waits for it
+_PLACING = threading.Lock()
+
+
 def _place(source: str, models_dir: str) -> str:
     """Move a finished file into the models folder, whole or not at all: the copy
     across disks can fail half way, and `.part` is not a model name."""
     final = os.path.join(models_dir, os.path.basename(source))
     partial = f"{final}.part"
-    try:
-        with located(path=final):
+    with _PLACING, located(path=final):
+        try:
             shutil.move(source, partial)
             os.replace(partial, final)
-    finally:
-        if os.path.exists(partial):
-            os.remove(partial)
+        finally:
+            if os.path.exists(partial):
+                os.remove(partial)
     return final
 
 

@@ -15,7 +15,7 @@ import msgpack
 
 #: An editor that needs a higher number starts no run here and asks to update the
 #: runner. When to raise it: `version` in WS_API.md
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 # client -> server
 M_VERSION = "version"

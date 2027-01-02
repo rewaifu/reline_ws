@@ -22,7 +22,8 @@ The wire protocol is specified in the frontend repository: **`WS_API.md`**.
 Встроенные пресеты остаются в редакторе. Для старых пресетов один раз откройте
 редактор по ссылке из ячейки. Конфиги с ошибками нужно исправить там же.
 Панель `/panel` обновляется каждые 2 секунды и запускает сохранённый `pipeline`.
-Если в папке результата уже есть файлы, новые сохраняются рядом, в `output_1`.
+Если в папке результата уже есть файлы, новые сохраняются рядом, в `output_1`, а с
+галочкой «Пропускать готовые страницы» в ту же папку добавляются недостающие.
 Клиентские хуки `prepare` и `beforeRun` при запуске из панели не выполняются.
 
 Если процесс сервера или туннеля завершается, ячейка запускает его снова
@@ -109,9 +110,10 @@ the folder of the images, however the two paths are written, and `cleandir` on a
 the root, the models, the saved presets or the images the run is about to read (links are followed).
 
 An output folder that has files in it and is not emptied by `cleandir` is left alone: the result goes
-to the first free of `output_1`, `output_2`…, and the user gets a warning. Only the root itself is
-written into as it is. Reading and unpacking a folder skip whatever the same config writes inside it,
-the numbered folders included.
+to the first free of `output_1`, `output_2`…, and the user gets a warning. Two are written into as
+they are: the root itself, and the folder of a writer with `skip_ready`, which makes only the pages
+that are not there yet. Reading and unpacking a folder skip whatever the same config writes inside
+it, the numbered folders included.
 
 Everything else that can refuse a run — not one image that opens, no folder of PSD sources, an
 unknown option, a broken model, an output folder that cannot be made — comes after the downloads and

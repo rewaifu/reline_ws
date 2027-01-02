@@ -31,6 +31,12 @@ from test_refused import Config, clean, everything, pack, psd, put, start, tree,
 from test_session import FakeSocket, code_of
 
 
+def adding(path: str, extension: str = "png") -> Config:
+    """A writer that skips the pages which are in its folder already."""
+    options = {"path": path, "format": extension, "skip_ready": True}
+    return {"type": "folder_writer", "options": options}
+
+
 def pages(root: str) -> dict[str, str]:
     """What is in every folder that has files: `{"raws": "a b"}`."""
     return {
@@ -151,6 +157,24 @@ TWICE: list[tuple[str, list[str], list[Config], dict[str, str]]] = [
         [reader("raws"), writer("comic"), reader("comic/covers"), writer("covers")],
         {"comic_1": "a", "comic_2": "a b", "covers": "a", "covers_1": "a b"},
     ),
+    (
+        "a writer that skips the ready pages adds the others to its folder",
+        ["raws"],
+        [everything("raws"), adding("raws/output")],
+        {"raws/output": "a b"},
+    ),
+    (
+        "…and no other writer does",
+        ["raws"],
+        [everything("raws"), adding("raws/one"), everything("raws"), writer("raws/one/two")],
+        {"raws/one": "a b", "raws/one/two": "a", "raws/one/two_1": "a b"},
+    ),
+    (
+        "…also in two passes",
+        ["raws/ch"],
+        [everything("raws"), adding("stage"), everything("stage"), adding("stage/final")],
+        {"stage/ch": "a b", "stage/final/ch": "a b"},
+    ),
 ]
 
 
@@ -162,7 +186,8 @@ async def check_twice(checks: Checks, tmp: str) -> None:
                 make_image(os.path.join(root, folder, f"{page}.png"))
             done = await run({"nodes": nodes}, root=root)
             assert done["ok"], (name, done)
-            assert {item["code"] for item in done.get("warnings", [])} <= {"output_exists"}, (name, done)
+            codes = {item["code"] for item in done.get("warnings", [])}
+            assert codes <= {"output_exists", "pages_ready"}, (name, done)
         checks.eq(name, pages(root), {**dict.fromkeys(sources, "a b"), **results})
 
 
@@ -366,6 +391,56 @@ async def check_helpers(checks: Checks, tmp: str) -> None:
     checks.eq("…also one behind a link", {folder for folder in pages(root) if folder.startswith("shortcut")}, {"shortcut_1/ch"})
 
 
+async def check_ready(checks: Checks, tmp: str) -> None:
+    root = os.path.join(tmp, "ready")
+    out = os.path.join(root, "raws", "out")
+    for page in ("1.jpg", "1.png", "2.png", "ch/1.png", "ch/2.png"):
+        make_image(os.path.join(root, "raws", page))
+    results = ["1.jpg.png", "1.png.png", "2.png", "ch", "ch/1.png", "ch/2.png"]
+    nodes = [everything("raws"), adding("raws/out")]
+    told: list[dict[str, Any]] = []
+
+    async def seen(nodes: list[Config] = nodes) -> list[Any]:
+        """The warnings of a run and the totals of its bar, in the order they come."""
+        conn = Connection(FakeSocket(), BusyGate())
+        done = await start(conn, {"nodes": nodes}, root)
+        assert done["ok"], done
+        told[:] = done["warnings"]
+        frames = [frame["d"].get("code") or frame["d"].get("total") for frame in conn.ws.frames]
+        return [*dict.fromkeys(filter(None, frames))]
+
+    same = "pages_same_name"
+    twice = [everything("raws"), adding("own"), everything("own"), adding("own")]
+    checks.eq("a pass over its own folder leaves no page out", await seen(twice), [same, 5])
+    checks.eq("no page is ready yet, so there is nothing to tell", await seen(), [same, 5])
+    checks.eq("…and all of them are made", tree(out), results)
+    for page in ("1.png.png", "ch/1.png"):
+        os.remove(os.path.join(out, page))
+    put(os.path.join(out, "2.png"), b"")
+    put(os.path.join(out, "1.jpg.png"), b"made before")
+    checks.eq("an empty file is a missing page", await seen(), [same, "pages_ready", 3])
+    params = {"path": out, "count": 2, "total": 5}
+    at = {"section": "nodes", "index": 1, "node": "folder_writer"}
+    got = told[1]["params"], told[1]["at"]
+    checks.eq("…the user learns how many are ready", got, (params, at))
+    checks.eq("…the names are those they would have got at once", tree(out), results)
+    sizes = [os.path.getsize(os.path.join(out, page)) for page in ("1.jpg.png", "2.png")]
+    checks.true("…the ready ones stay as they are", sizes[0] == len(b"made before") < sizes[1])
+    checks.eq("nothing left to do is not an error", await seen(), [same, "pages_ready"])
+    put(os.path.join(root, "raws", "torn.png"), b"not a picture")
+    left = [same, "pages_ready", 1, "images_skipped"]
+    checks.eq("…nor is a page that never opens", await seen(), left)
+    jpeg = [everything("raws"), adding("raws/out", "jpeg")]
+    checks.eq("pages in another format are made", await seen(jpeg), [same, 6, "images_skipped"])
+    await run({"nodes": nodes, "preprocess": clean("raws/out")}, root=root)
+    checks.eq("a folder that is emptied has no ready pages", tree(out), results)
+    os.remove(os.path.join(out, "2.png"))
+    await run({"nodes": nodes, "postprocess": psd("raws/out", "raws")}, root=root)
+    got = tree(os.path.join(out, "psd"))
+    layered = ["1.jpg.psd", "1.png.psd", "2.psd", "ch", "ch/1.psd", "ch/2.psd"]
+    checks.eq("a page that was ready gets its PSD too", got, layered)
+
+
 async def check_unfinished(checks: Checks, tmp: str) -> None:
     root = os.path.join(tmp, "unfinished")
     longest = f"{'a' * 251}.png"
@@ -462,6 +537,7 @@ def main() -> int:
             check_names,
             check_unknown,
             check_helpers,
+            check_ready,
             check_unfinished,
             check_frames,
         ):

@@ -270,9 +270,14 @@ def place_outputs(
     nodes: list[dict], postprocess: list[dict], cleaned: list[str], root: str | None
 ) -> list[RunError]:
     """Keep the results of earlier runs: an output folder that has files and is not about to
-    be emptied stays as it is, and the result goes to `output_1`. The root itself does not
-    move: next to it is outside of the storage. Returns what to tell the user about it."""
+    be emptied stays as it is, and the result goes to `output_1`, unless the writer is to add
+    the missing pages (`skip_ready`). The root itself does not move: next to it is outside of
+    the storage. Returns what to tell the user about it."""
     chains = chains_of(nodes)
+    for reader, writer in chains:
+        # a second pass over its own folder: every page is there before it begins
+        if same_path(reader["options"]["path"], writer["options"]["path"]):
+            writer["options"].pop("skip_ready", None)
     writers = {
         os.path.abspath(writer["options"]["path"]): writer
         for _, writer in chains
@@ -285,7 +290,8 @@ def place_outputs(
     # an outer folder first: what is inside goes along with it
     for folder in sorted(writers, key=len):
         emptied = any(holds(target, folder) for target in cleaned)
-        in_place = emptied or (root is not None and holds(folder, root))
+        continued = writers[folder]["options"].get("skip_ready")
+        in_place = emptied or continued or (root is not None and holds(folder, root))
         placed[folder] = folder if in_place else follow(folder, placed)
         if in_place or placed[folder] != folder or not has_files(folder):
             continue
@@ -645,8 +651,9 @@ class FolderWriter(FolderWriterNode):
     to `make_folders`. Nor is it made again in the middle of a run: it went away with its
     disk, and the other half of the book would land elsewhere."""
 
-    def __init__(self, options: FolderWriterOptions) -> None:
+    def __init__(self, options: FolderWriterOptions, skip_ready: bool) -> None:
         super(FolderWriterNode, self).__init__(options)
+        self.skip_ready = skip_ready
         self.written: list[str] = []
 
     def single_process(self, file: ImageFile) -> None:
@@ -657,6 +664,28 @@ class FolderWriter(FolderWriterNode):
         with whole_file(path) as part:
             save(file.data, part)
         self.written.append(page)
+
+
+def leave_out_ready(pages: Pages, writer: FolderWriter) -> int:
+    """Skip the pages whose results are in the folder already: they count as written.
+    Returns how many."""
+    results = {
+        f"{os.path.relpath(name, pages.dir_path)}.{writer.options.format}": path
+        for path, name in pages.names.items()
+    }
+    ready: set[str] = set()
+    for chapter in {os.path.dirname(page) for page in results}:
+        folder = os.path.join(os.path.abspath(writer.options.path), chapter)
+        # listed: a network disk takes long to look for thousands of pages one by one
+        with suppress(FileNotFoundError), os.scandir(folder) as files:
+            for file in files:
+                page = os.path.join(chapter, file.name)
+                if page in results and file.stat().st_size:
+                    ready.add(results[page])
+                    writer.written.append(page)
+    pages.image_paths = [path for path in pages.image_paths if path not in ready]
+    pages.end = len(pages.image_paths)
+    return len(ready)
 
 
 def make_folders(steps: list[PlanStep]) -> None:
@@ -690,7 +719,9 @@ def build_node(item: dict) -> Node:
             options = FolderReaderOptions(**item["options"])
             return FolderReader(options, item.get("results", ()), item.get("brought", ()))
         if item["type"] == "folder_writer":
-            return FolderWriter(FolderWriterOptions(**item["options"]))
+            options = {**item["options"]}
+            skip_ready = options.pop("skip_ready", False)
+            return FolderWriter(FolderWriterOptions(**options), skip_ready)
         return Pipeline.from_json([item]).nodes[0]  # pyright: ignore[reportArgumentType]
     except Exception as exc:
         # a file that cannot be opened and a lack of memory name themselves
@@ -957,10 +988,17 @@ class PipelineWs:
                 for problem in (files_skipped(step, data), pages_same_name(step, data)):
                     if problem is not None:
                         await tracker.warn(problem)
+                last = self.steps[end - 1]
+                if isinstance(last.node, FolderWriter) and last.node.skip_ready:
+                    ready = await in_worker(
+                        leave_out_ready, data, last.node, path=last.path, **last.at
+                    )
+                    if ready:
+                        await tracker.warn(pages_ready(last, ready, total))
 
             if chain:
                 finished = await self._run_chain_group(
-                    tracker, cancel_event, image_window, step, chain, data, total
+                    tracker, cancel_event, image_window, step, chain, data, len(data)
                 )
                 if not finished:
                     return False
@@ -1086,6 +1124,19 @@ def pages_same_name(step: PlanStep, data: Pages) -> RunError | None:
     )
     error.at = step.at
     return error
+
+
+def pages_ready(step: PlanStep, ready: int, total: int) -> RunError:
+    """Nothing is wrong, the user learns how much is left to do."""
+    notice = RunError(
+        Code.PAGES_READY,
+        f"{ready} of {total} pages are in {step.path} already and will be skipped",
+        path=step.path,
+        count=ready,
+        total=total,
+    )
+    notice.at = step.at
+    return notice
 
 
 def images_skipped(step: PlanStep, lost: list[str], total: int) -> RunError:

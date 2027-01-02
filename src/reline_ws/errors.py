@@ -102,6 +102,7 @@ class Code(str, Enum):
     ARCHIVE_BESIDE = "archive_beside"
     ARCHIVES_SAME_NAME = "archives_same_name"
     PAGES_SAME_NAME = "pages_same_name"
+    PAGES_READY = "pages_ready"
     FILES_SKIPPED = "files_skipped"
     IMAGES_SKIPPED = "images_skipped"
     CLEAN_INCOMPLETE = "clean_incomplete"

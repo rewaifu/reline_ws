@@ -551,11 +551,25 @@ def check_downloads(checks: Checks, tmp: str) -> None:
         checks.eq("…and the file is whole", os.path.getsize(path), 7000)
     error = checks.fails("nobody answers", "download_unreachable", install_model, models, "x", f"{host}/x.pth")
     checks.true("…with the reason", "ConnectionRefusedError" in error.params["reason"])
-    checks.fails("a link that is not one", "download_unreachable", install_model, models, "x", "models/x.pth")
+    for text in ("models/x.pth", r"C:\models\x.pth", "ask a friend", "link: https://host/x.pth"):
+        name = f"a text where the link should be: {text}"
+        checks.fails(name, "download_not_model", install_model, models, "x", text)
 
     pack = os.path.join(tmp, "pack.zip")
     make_zip(pack, {"readme.txt": b"no model here"})
     checks.fails("an archive without the model", "download_not_model", install_model, models, "4x_b", f"file://{pack}")
+
+    def no_room(source: str, target: str) -> None:
+        shutil.copyfile(source, target)
+        raise OSError(errno.ENOSPC, "No space left on device", source, None, target)
+
+    make_zip(pack, {"4x_b.pth": b"weights"})
+    args = (models, "4x_b", f"file://{pack}")
+    with mock.patch.object(shutil, "move", no_room):
+        error = checks.fails("no room for the model", "disk_full", install_model, *args)
+    final = os.path.join(models, "4x_b.pth")
+    checks.eq("…on the disk of models, not the temporary one", error.params["path"], final)
+    checks.eq("…and no part of it stays there", os.listdir(models), ["fine.pth"])
 
 
 def check_archives(checks: Checks, tmp: str) -> None:

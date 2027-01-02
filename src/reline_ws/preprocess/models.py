@@ -112,8 +112,8 @@ def download(name: str, url: str, dest: str, on_bytes: ByteCallback | None = Non
         )
 
     # checked here: urllib's own complaint quotes the whole link, query included
-    if not urlsplit(url).scheme:
-        raise unreachable("not a link")
+    if urlsplit(url).scheme not in ("http", "https", "ftp", "file"):
+        raise _not_a_model(name, url, "not a link")
     request = urllib.request.Request(
         url,
         headers={
@@ -201,6 +201,10 @@ def _place(source: str, models_dir: str) -> str:
         try:
             shutil.move(source, partial)
             os.replace(partial, final)
+        except OSError as exc:
+            # `shutil` names the file it was reading, and it is the models folder that failed
+            del exc.filename
+            raise
         finally:
             if os.path.exists(partial):
                 os.remove(partial)

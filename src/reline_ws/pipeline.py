@@ -655,6 +655,8 @@ class FolderWriter(FolderWriterNode):
         super(FolderWriterNode, self).__init__(options)
         self.skip_ready = skip_ready
         self.written: list[str] = []
+        #: names of the pages whose PSDs are there already
+        self.composed: set[str] = set()
 
     def single_process(self, file: ImageFile) -> None:
         os.stat(self.options.path)
@@ -666,24 +668,29 @@ class FolderWriter(FolderWriterNode):
         self.written.append(page)
 
 
-def leave_out_ready(pages: Pages, writer: FolderWriter) -> int:
-    """Skip the pages whose results are in the folder already: they count as written.
+def leave_out_ready(pages: Pages, writer: FolderWriter, with_psd: bool) -> int:
+    """Skip the pages whose results are in the folder already: they count as written. In a run
+    that makes PSDs a PSD is enough, the image may have been deleted after it.
     Returns how many."""
-    results = {
-        f"{os.path.relpath(name, pages.dir_path)}.{writer.options.format}": path
-        for path, name in pages.names.items()
-    }
-    ready: set[str] = set()
-    for chapter in {os.path.dirname(page) for page in results}:
+    names = {path: os.path.relpath(name, pages.dir_path) for path, name in pages.names.items()}
+    results = {f"{name}.{writer.options.format}": name for name in names.values()}
+    if with_psd:
+        results |= {os.path.join("psd", f"{name}.psd"): name for name in names.values()}
+    there: set[str] = set()
+    for chapter in {os.path.dirname(result) for result in results}:
         folder = os.path.join(os.path.abspath(writer.options.path), chapter)
         # listed: a network disk takes long to look for thousands of pages one by one
         with suppress(FileNotFoundError), os.scandir(folder) as files:
             for file in files:
-                page = os.path.join(chapter, file.name)
-                if page in results and file.stat().st_size:
-                    ready.add(results[page])
-                    writer.written.append(page)
-    pages.image_paths = [path for path in pages.image_paths if path not in ready]
+                result = os.path.join(chapter, file.name)
+                # a file that was deleted meanwhile does not hide the others
+                with suppress(FileNotFoundError):
+                    if result in results and file.stat().st_size:
+                        there.add(result)
+    ready = {results[result] for result in there}
+    writer.composed |= {results[result] for result in there if result.endswith(".psd")}
+    writer.written += [f"{name}.{writer.options.format}" for name in ready]
+    pages.image_paths = [path for path in pages.image_paths if names[path] not in ready]
     pages.end = len(pages.image_paths)
     return len(ready)
 
@@ -691,12 +698,12 @@ def leave_out_ready(pages: Pages, writer: FolderWriter) -> int:
 def make_folders(steps: list[PlanStep]) -> None:
     """Make the folders of the writers: all of them, or none when one cannot be made."""
     missing: list[str] = []
-    #: chains that write into one folder share its list
-    written: dict[str | None, list[str]] = {}
+    #: chains that write into one folder share what is known about its pages
+    known: dict[str | None, tuple[list[str], set[str]]] = {}
     try:
         for step in steps:
             if isinstance(step.node, FolderWriter):
-                step.node.written = written.setdefault(step.path, [])
+                step.node.written, step.node.composed = known.setdefault(step.path, ([], set()))
                 with located(fallback=Code.BAD_OPTIONS, path=step.path, **step.at):
                     folder = os.path.abspath(step.node.options.path)
                     while not os.path.lexists(folder) and folder != os.path.dirname(folder):
@@ -850,40 +857,47 @@ def check_paths(section: str, items: list[dict]) -> None:
                 raise error
 
 
+def psd_entry(writer: PlanStep, postprocess: list[dict]) -> tuple[int, dict] | None:
+    """The entry of the `postprocess` section for one writer's output, with its position.
+
+    The writer claims its entry by output path (`path` == its own folder):
+    uids are reminted on every import, paths are the stable identity. No
+    entry, or no `source_path` on it — nothing to do.
+    """
+    for position, item in enumerate(postprocess):
+        options = item.get("options")
+        if item.get("type") != "psd_postprocess" or not isinstance(options, dict):
+            continue
+        source = options.get("source_path")
+        if options.get("path") == writer.path and isinstance(source, str) and source:
+            return position, item
+    return None
+
+
 async def run_postprocess_for(
     tracker: ProgressTracker,
     cancel_event: asyncio.Event,
     writer: PlanStep,
     postprocess: list[dict],
 ) -> bool:
-    """PSD pass for one writer's output, from the `postprocess` section.
-
-    The writer claims its entry by output path (`path` == its own folder):
-    uids are reminted on every import, paths are the stable identity. No
-    entry, or no `source_path` on it — nothing to do.
-    """
-    output = writer.path
-    if output is None or not isinstance(writer.node, FolderWriter):
+    """PSD pass for one writer's output."""
+    entry = psd_entry(writer, postprocess)
+    if entry is None or not isinstance(writer.node, FolderWriter):
         return True
-    for position, item in enumerate(postprocess):
-        options = item.get("options")
-        if item.get("type") != "psd_postprocess" or not isinstance(options, dict):
-            continue
-        source = options.get("source_path")
-        if options.get("path") != output or not isinstance(source, str) or not source:
-            continue
-        return await run_postprocess(
-            tracker,
-            cancel_event,
-            f"{writer.label} PSD",
-            output,
-            writer.node.written,
-            source,
-            str(options.get("fit") or "original"),
-            bool(options.get("delete_originals") or False),
-            place_of("postprocess", item, position),
-        )
-    return True
+    position, item = entry
+    options = item["options"]
+    return await run_postprocess(
+        tracker,
+        cancel_event,
+        f"{writer.label} PSD",
+        options["path"],
+        writer.node.written,
+        writer.node.composed,
+        options["source_path"],
+        str(options.get("fit") or "original"),
+        bool(options.get("delete_originals") or False),
+        place_of("postprocess", item, position),
+    )
 
 
 class PipelineWs:
@@ -990,8 +1004,9 @@ class PipelineWs:
                         await tracker.warn(problem)
                 last = self.steps[end - 1]
                 if isinstance(last.node, FolderWriter) and last.node.skip_ready:
+                    with_psd = psd_entry(last, self.postprocess) is not None
                     ready = await in_worker(
-                        leave_out_ready, data, last.node, path=last.path, **last.at
+                        leave_out_ready, data, last.node, with_psd, path=last.path, **last.at
                     )
                     if ready:
                         await tracker.warn(pages_ready(last, ready, total))

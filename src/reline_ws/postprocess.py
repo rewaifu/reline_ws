@@ -179,6 +179,7 @@ def _run_postprocess(
     state: PostState,
     processed_dir: str,
     pages: list[str],
+    composed: set[str],
     source_dir: str,
     fit_name: str,
     delete_originals: bool = False,
@@ -188,16 +189,20 @@ def _run_postprocess(
     for page in sorted(pages, key=natural_key):
         chapter, name = os.path.split(page)
         path = os.path.join(processed_dir, page)
-        if os.path.isfile(path):
+        if os.path.splitext(page)[0] in composed or os.path.isfile(path):
             chapters.setdefault(chapter, {})[os.path.splitext(name)[0]] = path
     pairs: list[tuple[str, str, str]] = []
     for chapter, stems in chapters.items():
+        if all(os.path.join(chapter, stem) in composed for stem in stems):
+            continue
         sources = _collect_stems(os.path.join(source_dir, chapter), state, stems)
+        # the finished pages are paired too: without them the others would get wrong sources
         for stem, processed_path, original_path in pair_stems(stems, sources):
-            pairs.append((os.path.join(chapter, stem), processed_path, original_path))
-    if not pairs:
+            if (page := os.path.join(chapter, stem)) not in composed:
+                pairs.append((page, processed_path, original_path))
+    if not pairs and not composed:
         return
-    paired = {stem for stem, _, _ in pairs}
+    paired = {stem for stem, _, _ in pairs} | composed
     written = [os.path.join(chapter, stem) for chapter, stems in chapters.items() for stem in stems]
     state.skipped = [stem for stem in written if stem not in paired]
     state.pages = len(written)
@@ -250,6 +255,7 @@ async def run_postprocess(
     label: str,
     processed_dir: str,
     pages: list[str],
+    composed: set[str],
     source_dir: str,
     fit_name: str,
     delete_originals: bool,
@@ -268,6 +274,7 @@ async def run_postprocess(
             state,
             processed_dir,
             pages,
+            composed,
             source_dir,
             fit_name,
             delete_originals,
@@ -308,7 +315,7 @@ def _psd_problem(state: PostState, processed_dir: str, source_dir: str) -> RunEr
             total=state.pages,
             names=state.skipped[:MAX_FILES],
         )
-    if state.total == 0:
+    if state.pages == 0:
         return RunError(
             Code.PSD_NONE,
             f"no PSD was composed: nothing in {source_dir} pairs with {processed_dir}",

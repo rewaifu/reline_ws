@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -26,6 +27,7 @@ from reline_ws.gate import BusyGate
 from reline_ws.postprocess import natural_key, page_names, pair_stems
 from reline_ws.session import Connection
 from test_errors import run, writer
+from test_outputs import adding
 from test_refused import everything, start
 from test_session import FakeSocket
 
@@ -105,6 +107,59 @@ async def check_chapters(checks: Checks, tmp: str) -> None:
         await run({"nodes": nodes, "postprocess": psd(twice, False, source)}, root=root)
         psds = {f"psd/{name}.psd": (greys[name], top) for name, top in tops.items()}
         checks.eq("both pages of one name get a source", look(f"{root}/{twice}"), pages | psds)
+
+
+async def check_ready(checks: Checks, tmp: str) -> None:
+    raws, clean, root = (os.path.join(tmp, f"ready_{name}") for name in ("raws", "clean", "root"))
+    pages = {"ch1/1.png": 10, "ch1/2.png": 20, "ch1/3.png": 30, "ch2/1.png": 40, "ch2/2.png": 50}
+    sources = {"ch1/a.png": 110, "ch1/b.png": 120, "ch1/c.png": 130, "ch2/1.png": 140}
+    draw(clean, 8, sources | {"1.png": 150, "2.png": 160})
+    os.mkdir(root)
+
+    async def made(nodes: list[dict[str, Any]], path: str, delete: bool = False) -> list[Any]:
+        """What the run tells about the pages and the PSDs, then the totals of its bars."""
+        options = {"path": path, "source_path": clean, "delete_originals": delete}
+        entry = {"type": "psd_postprocess", "options": options}
+        conn = Connection(FakeSocket(), BusyGate())
+        done = await start(conn, {"nodes": nodes, "postprocess": [entry]}, root)
+        assert done["ok"], done
+        warnings = [(item["code"], item["params"]) for item in done.get("warnings", [])]
+        totals = [frame["d"].get("total") for frame in conn.ws.of("progress")]
+        told = [(code, params["count"], params["total"]) for code, params in warnings]
+        return [*told, *dict.fromkeys(filter(None, totals))]
+
+    lone = ("psd_skipped", 1, 5)
+    for path, delete in (("kept", False), ("gone", True)):
+        nodes, out = [everything(raws), adding(path)], os.path.join(root, path)
+        draw(raws, 32, pages)
+        checks.eq("a page without a source is told", await made(nodes, path), [lone, 5, 4])
+        want = look(out) | {"ch1/2.png": (77, 77), "psd/ch1/2.psd": (77, 120)}
+        want["psd/ch1/1.psd"] = want["psd/ch2/1.psd"]
+        for name in ("ch1/3.png", "psd/ch1/2.psd", "psd/ch1/3.psd"):
+            os.remove(os.path.join(out, name))
+        draw(out, 32, {"ch1/2.png": 77})
+        shutil.copy(os.path.join(out, "psd/ch2/1.psd"), os.path.join(out, "psd/ch1/1.psd"))
+        if delete:
+            os.remove(os.path.join(out, "ch1/1.png"))
+            want = {name: greys for name, greys in want.items() if not name.startswith("ch1/")}
+        got = await made(nodes, path, delete)
+        checks.eq("an image or a PSD makes a page ready", got, [("pages_ready", 4, 5), lone, 1, 2])
+        checks.eq("…which stays as it is, and the rest get their own sources", look(out), want)
+        os.remove(os.path.join(raws, "ch2/2.png"))
+        with mock.patch.object(postprocess, "_collect_stems", side_effect=AssertionError):
+            got = await made(nodes, path, delete)
+        checks.eq("no source is opened when every PSD is there", got, [("pages_ready", 4, 4)])
+        checks.eq("…and nothing changes", look(out), want)
+    got = await made([everything(raws), adding("gone")], "elsewhere")
+    checks.eq("without PSDs only an image makes it ready", got, [("pages_ready", 1, 4), 3])
+
+    draw(raws, 32, {"one/1.png": 50, "two/2.png": 60})
+    into, out = adding("both"), os.path.join(root, "both/psd")
+    nodes = [everything(f"{raws}/one"), into, everything(f"{raws}/two"), into]
+    await made(nodes, "both")
+    shutil.copy(os.path.join(out, "2.psd"), os.path.join(out, "1.psd"))
+    await made(nodes, "both")
+    checks.eq("the next chain into the folder leaves it as well", look(out)["1.psd"], (60, 160))
 
 
 async def check_progress(checks: Checks, tmp: str) -> None:
@@ -226,6 +281,7 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="reline_ws_psd_") as tmp:
             asyncio.run(check_chapters(checks, tmp))
+            asyncio.run(check_ready(checks, tmp))
             asyncio.run(check_progress(checks, tmp))
     finally:
         logging.disable(logging.NOTSET)

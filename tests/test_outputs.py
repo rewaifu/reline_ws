@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from typing import Any
 from unittest import mock
 
@@ -439,6 +440,22 @@ async def check_ready(checks: Checks, tmp: str) -> None:
     got = tree(os.path.join(out, "psd"))
     layered = ["1.jpg.psd", "1.png.psd", "2.psd", "ch", "ch/1.psd", "ch/2.psd"]
     checks.eq("a page that was ready gets its PSD too", got, layered)
+
+    listed = os.scandir
+
+    def one_deleted(folder: str) -> Any:
+        """The first file of the folder goes away as soon as it is listed."""
+        files = sorted(listed(folder), key=lambda file: file.name)
+        os.remove(files[0])
+        return nullcontext(files)
+
+    raws = os.path.join(root, "raws")
+    files = [os.path.join(raws, page) for page in ("1.jpg", "1.png", "2.png")]
+    left = pipeline.Pages(files, raws, pepeline.ImgColor.RGB)
+    node = pipeline.FolderWriter(pipeline.FolderWriterOptions(path=out, format="png"), True)
+    with mock.patch.object(os, "scandir", one_deleted):
+        ready = pipeline.leave_out_ready(left, node, False)
+    checks.eq("a file deleted meanwhile does not hide the others", ready, 2)
 
 
 async def check_unfinished(checks: Checks, tmp: str) -> None:

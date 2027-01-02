@@ -216,7 +216,7 @@ class ModelCatalog:
         because the database could not be reached. Raises `ModelDbError` only
         when there is nothing at all to serve.
         """
-        if self._due(refresh):
+        if self._due(refresh) or (self.fetched_at is None and self._inflight is not None):
             await self.refresh()
         if self.fetched_at is None:
             raise ModelDbError(self.last_error or "no model list yet")

@@ -179,6 +179,18 @@ async def check_failures(checks: Checks, tmp: str) -> None:
     checks.eq("five simultaneous requests make one fetch", slow.calls, 1)
     checks.eq("…and all get the list", [len(a["files"]) for a in answers], [2] * 5)
 
+    catalog = make_catalog(os.path.join(tmp, "f"), slow, clock)
+    loading = asyncio.create_task(catalog.refresh())
+    await asyncio.sleep(0.05)
+    checks.eq("the first list is waited for", (await catalog.snapshot())["files"], FILES)
+    await loading
+    slow.body = FILES[:1]
+    loading = asyncio.create_task(catalog.refresh())
+    await asyncio.sleep(0.05)
+    answer = await catalog.snapshot(refresh=True)
+    checks.eq("with a copy at hand nobody waits", answer["files"], FILES)
+    await loading
+
 
 async def check_method(checks: Checks, tmp: str) -> None:
     clock, network = Clock(), Network()

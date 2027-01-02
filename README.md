@@ -225,7 +225,7 @@ must not buffer or time out mid-run. In order:
    Without the upgrade bits the handshake fails while `/health` keeps working —
    the two probes together say whether to look at the process or at the proxy.
 
-The client sends `echo` every 5 s and gives up after 15 s of silence, so any
+The client sends `echo` every 5 s and gives up after 45 s of silence, so any
 idle timeout the proxy applies is reset by traffic.
 
 ### When the tab goes away
